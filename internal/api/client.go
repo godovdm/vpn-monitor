@@ -1,16 +1,23 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/godovdm/vpn-monitor/internal/events"
 )
 
-const defaultClientTimeout = 5 * time.Second
+const (
+	defaultClientTimeout = 5 * time.Second
+	sseMaxTokenSize      = 1024 * 1024
+)
 
 // ErrDaemonUnreachable indicates the local vpn-monitor daemon could not be contacted.
 var ErrDaemonUnreachable = errors.New("vpn-monitor daemon is unreachable")
@@ -73,6 +80,168 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	}
 
 	return resp, nil
+}
+
+// Events calls GET /api/v1/events with an optional limit.
+func (c *Client) Events(
+	ctx context.Context,
+	limit int,
+) ([]events.Event, error) {
+	path := "/api/v1/events"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+
+	var resp EventsResponse
+	if err := c.getJSON(
+		ctx,
+		path,
+		&resp,
+	); err != nil {
+		return nil, err
+	}
+	if resp.Events == nil {
+		return []events.Event{}, nil
+	}
+
+	return resp.Events, nil
+}
+
+// StreamEvents subscribes to GET /api/v1/events/stream over SSE and invokes onEvent
+// for each received Event until ctx is canceled, the stream ends, or onEvent returns an error.
+func (c *Client) StreamEvents(
+	ctx context.Context,
+	onEvent func(events.Event) error,
+) error {
+	path := "/api/v1/events/stream"
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodGet,
+		c.baseURL+path,
+		nil,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"build request %s: %w",
+			path,
+			err,
+		)
+	}
+	req.Header.Set(
+		"Accept",
+		"text/event-stream",
+	)
+
+	// Copy the underlying http.Client with Timeout disabled so long-lived SSE
+	// connections are bounded only by ctx cancellation.
+	streamClient := *c.httpClient
+	streamClient.Timeout = 0
+
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return fmt.Errorf(
+			"%w: %w",
+			ErrDaemonUnreachable,
+			err,
+		)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf(
+			"daemon returned HTTP %d for %s",
+			resp.StatusCode,
+			path,
+		)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(
+		make(
+			[]byte,
+			0,
+			64*1024,
+		),
+		sseMaxTokenSize,
+	)
+
+	var dataLines []string
+	dispatch := func() error {
+		if len(dataLines) == 0 {
+			return nil
+		}
+		payload := strings.Join(
+			dataLines,
+			"\n",
+		)
+		dataLines = dataLines[:0]
+
+		var ev events.Event
+		if err := json.Unmarshal(
+			[]byte(payload),
+			&ev,
+		); err != nil {
+			return fmt.Errorf(
+				"decode SSE event: %w",
+				err,
+			)
+		}
+
+		if onEvent != nil {
+			return onEvent(ev)
+		}
+
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if err := dispatch(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(
+			line,
+			":",
+		) {
+			continue
+		}
+		if after, found := strings.CutPrefix(
+			line,
+			"data:",
+		); found {
+			dataLines = append(
+				dataLines,
+				strings.TrimPrefix(
+					after,
+					" ",
+				),
+			)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return fmt.Errorf(
+			"read SSE stream: %w",
+			err,
+		)
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	return dispatch()
 }
 
 func (c *Client) getJSON(

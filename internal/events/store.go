@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/godovdm/vpn-monitor/internal/clock"
 )
 
 const (
@@ -49,6 +51,19 @@ type Store interface {
 	Subscribe(ctx context.Context) <-chan Event
 }
 
+// RingStoreOption customizes a RingStore instance.
+type RingStoreOption func(*RingStore)
+
+// WithClock configures the Clock used for default event timestamps and outage duration tracking.
+func WithClock(clk clock.Clock) RingStoreOption {
+	return func(s *RingStore) {
+		if clk != nil {
+			s.clock = clk
+			s.outages = NewOutageTracker(clk)
+		}
+	}
+}
+
 // RingStore is an in-memory ring-buffer implementation of Store.
 type RingStore struct {
 	mu          sync.RWMutex
@@ -58,15 +73,21 @@ type RingStore struct {
 	nextID      uint64
 	nextSubID   uint64
 	subscribers map[uint64]chan Event
+	clock       clock.Clock
+	outages     *OutageTracker
 }
 
 // NewRingStore creates a RingStore with the given maximum capacity.
-func NewRingStore(capacity int) *RingStore {
+func NewRingStore(
+	capacity int,
+	opts ...RingStoreOption,
+) *RingStore {
 	if capacity <= 0 {
 		capacity = defaultCapacity
 	}
 
-	return &RingStore{
+	defaultClk := clock.NewReal()
+	store := &RingStore{
 		mu:          sync.RWMutex{},
 		buf:         make([]Event, capacity),
 		head:        0,
@@ -74,11 +95,29 @@ func NewRingStore(capacity int) *RingStore {
 		nextID:      0,
 		nextSubID:   0,
 		subscribers: map[uint64]chan Event{},
+		clock:       defaultClk,
+		outages:     NewOutageTracker(defaultClk),
 	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(store)
+		}
+	}
+
+	return store
 }
 
 // Append records event in the ring buffer and broadcasts it to active subscribers.
 func (s *RingStore) Append(event Event) Event {
+	if event.Timestamp.IsZero() && s.clock != nil {
+		event.Timestamp = s.clock.Now()
+	}
+
+	if s.outages != nil {
+		event = s.outages.Apply(event)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

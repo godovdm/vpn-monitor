@@ -3,6 +3,7 @@ package api
 import (
 	"time"
 
+	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
 )
 
@@ -23,4 +24,14 @@ type HealthResponse struct {
 	Status    string    `json:"status"`
 	Version   string    `json:"version"`
 	Timestamp time.Time `json:"timestamp"`
+}
+
+// EventsResponse is the JSON payload returned by GET /api/v1/events.
+type EventsResponse struct {
+	Events []events.Event `json:"events"`
+}
+
+// ErrorResponse is the JSON payload returned on API error responses.
+type ErrorResponse struct {
+	Error string `json:"error"`
 }

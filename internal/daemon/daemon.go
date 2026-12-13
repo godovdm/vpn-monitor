@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/api"
@@ -101,6 +103,14 @@ func New(
 		"GET /api/v1/health",
 		d.handleHealth,
 	)
+	d.mux.HandleFunc(
+		"GET /api/v1/events",
+		d.handleEvents,
+	)
+	d.mux.HandleFunc(
+		"GET /api/v1/events/stream",
+		d.handleEventsStream,
+	)
 
 	for _, opt := range opts {
 		opt(d)
@@ -159,6 +169,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		Addr:              d.cfg.Daemon.Addr(),
 		Handler:           d.mux,
 		ReadHeaderTimeout: readHeaderTimeout,
+		BaseContext: func(_ net.Listener) context.Context {
+			return ctx
+		},
 	}
 
 	errCh := make(
@@ -231,6 +244,125 @@ func (d *Daemon) handleHealth(
 		http.StatusOK,
 		resp,
 	)
+}
+
+func (d *Daemon) handleEvents(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	limit := 0
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 0 {
+			writeJSON(
+				w,
+				http.StatusBadRequest,
+				api.ErrorResponse{
+					Error: "invalid limit parameter: must be a non-negative integer",
+				},
+			)
+			return
+		}
+		limit = parsed
+	}
+
+	var evs []events.Event
+	if d.events != nil {
+		evs = d.events.List(limit)
+	}
+	if evs == nil {
+		evs = []events.Event{}
+	}
+
+	writeJSON(
+		w,
+		http.StatusOK,
+		api.EventsResponse{
+			Events: evs,
+		},
+	)
+}
+
+func (d *Daemon) handleEventsStream(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(
+			w,
+			http.StatusInternalServerError,
+			api.ErrorResponse{
+				Error: "streaming unsupported",
+			},
+		)
+		return
+	}
+
+	if d.events == nil {
+		writeJSON(
+			w,
+			http.StatusServiceUnavailable,
+			api.ErrorResponse{
+				Error: "event store unavailable",
+			},
+		)
+		return
+	}
+
+	sub := d.events.Subscribe(r.Context())
+
+	headers := w.Header()
+	headers.Set(
+		"Content-Type",
+		"text/event-stream",
+	)
+	headers.Set(
+		"Cache-Control",
+		"no-cache",
+	)
+	headers.Set(
+		"Connection",
+		"keep-alive",
+	)
+	headers.Set(
+		"X-Accel-Buffering",
+		"no",
+	)
+
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(
+		w,
+		": connected\n\n",
+	)
+	flusher.Flush()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-sub:
+			if !open {
+				return
+			}
+
+			payload, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+
+			if _, err := fmt.Fprintf(
+				w,
+				"id: %d\nevent: %s\ndata: %s\n\n",
+				ev.ID,
+				ev.Type,
+				payload,
+			); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 func writeJSON(
