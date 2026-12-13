@@ -216,14 +216,14 @@ func TestMonitorClassifiesOKSlowFailAndHeadFallback(t *testing.T) {
 		)
 	}
 
-	if results[3].Status != canary.StatusFail || results[3].HTTPStatus != http.StatusServiceUnavailable || results[3].FailureStage != "http" {
+	if results[3].Status != canary.StatusFail || results[3].HTTPStatus != http.StatusServiceUnavailable || results[3].FailureStage != canary.StageHTTP {
 		t.Errorf(
 			"http-503-site = %+v, want FAIL, HTTP 503, stage=http",
 			results[3],
 		)
 	}
 
-	if results[4].Status != canary.StatusFail || results[4].FailureStage != "tcp" {
+	if results[4].Status != canary.StatusFail || results[4].FailureStage != canary.StageTCP {
 		t.Errorf(
 			"tcp-dead-site = %+v, want FAIL, stage=tcp",
 			results[4],
@@ -514,6 +514,175 @@ func TestMonitorEmitsTransitionEventsWithOutageDuration(t *testing.T) {
 		t.Errorf(
 			"evs[3] = %+v, want canary.recovered for corp with 2m duration",
 			evs[3],
+		)
+	}
+}
+
+func TestMonitorExpectedViaRouterVsDirectVsNetbird(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		_ *http.Request,
+	) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		17,
+		0,
+		0,
+		0,
+		time.UTC,
+	)
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(50)
+
+	vpns := []host.LocalVPN{
+		{
+			Name:      "NetBird",
+			Kind:      host.VPNKindNetBird,
+			Interface: "utun3",
+			IPv4:      "100.64.1.2",
+		},
+	}
+
+	cases := []struct {
+		name         string
+		expectedVia  string
+		routeIface   string
+		routerOnline bool
+		wantStatus   canary.Status
+		wantVia      string
+	}{
+		{
+			name:         "router expected matches en0 when router online",
+			expectedVia:  "router",
+			routeIface:   "en0",
+			routerOnline: true,
+			wantStatus:   canary.StatusOK,
+			wantVia:      "router",
+		},
+		{
+			name:         "router expected fails as wrong route when router offline",
+			expectedVia:  "router",
+			routeIface:   "en0",
+			routerOnline: false,
+			wantStatus:   canary.StatusWrongRoute,
+			wantVia:      "direct",
+		},
+		{
+			name:         "router expected fails as wrong route when captured by netbird",
+			expectedVia:  "router",
+			routeIface:   "utun3",
+			routerOnline: true,
+			wantStatus:   canary.StatusWrongRoute,
+			wantVia:      "netbird",
+		},
+		{
+			name:         "direct expected matches en0 when router offline",
+			expectedVia:  "direct",
+			routeIface:   "en0",
+			routerOnline: false,
+			wantStatus:   canary.StatusOK,
+			wantVia:      "direct",
+		},
+		{
+			name:         "direct expected matches en0 when router online",
+			expectedVia:  "direct",
+			routeIface:   "en0",
+			routerOnline: true,
+			wantStatus:   canary.StatusOK,
+			wantVia:      "router",
+		},
+		{
+			name:         "direct expected fails as wrong route when captured by netbird",
+			expectedVia:  "direct",
+			routeIface:   "utun3",
+			routerOnline: true,
+			wantStatus:   canary.StatusWrongRoute,
+			wantVia:      "netbird",
+		},
+		{
+			name:         "netbird expected matches utun3",
+			expectedVia:  "netbird",
+			routeIface:   "utun3",
+			routerOnline: true,
+			wantStatus:   canary.StatusOK,
+			wantVia:      "netbird",
+		},
+		{
+			name:         "netbird expected fails as wrong route when leaving via en0",
+			expectedVia:  "netbird",
+			routeIface:   "en0",
+			routerOnline: true,
+			wantStatus:   canary.StatusWrongRoute,
+			wantVia:      "router",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(
+			tc.name,
+			func(t *testing.T) {
+				t.Parallel()
+
+				probe := &fakeHostProbe{
+					routesByHost: nil,
+					defaultRoute: host.Route{
+						Interface: tc.routeIface,
+						Gateway:   "",
+					},
+				}
+				targets := []config.CanaryConfig{
+					{
+						Name:          tc.name,
+						URL:           srv.URL,
+						ExpectedVia:   tc.expectedVia,
+						SlowThreshold: 500 * time.Millisecond,
+					},
+				}
+
+				mon := canary.NewMonitor(
+					targets,
+					probe,
+					func() []host.LocalVPN {
+						return vpns
+					},
+					store,
+					clk,
+					canary.WithRouterOnline(func() bool {
+						return tc.routerOnline
+					}),
+				)
+
+				results := mon.Poll(context.Background())
+				if len(results) != 1 {
+					t.Fatalf(
+						"len(results) = %d, want 1",
+						len(results),
+					)
+				}
+				if results[0].Status != tc.wantStatus {
+					t.Errorf(
+						"Status = %q, want %q (res=%+v)",
+						results[0].Status,
+						tc.wantStatus,
+						results[0],
+					)
+				}
+				if results[0].Via != tc.wantVia {
+					t.Errorf(
+						"Via = %q, want %q",
+						results[0].Via,
+						tc.wantVia,
+					)
+				}
+			},
 		)
 	}
 }

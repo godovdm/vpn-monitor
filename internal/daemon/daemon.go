@@ -235,19 +235,9 @@ func New(
 		)
 	}
 
-	d.canaryMonitor = canary.NewMonitor(
-		cfg.Canaries,
-		hostProbe,
-		func() []host.LocalVPN {
-			return collector.Snapshot().LocalVPNs
-		},
-		store,
-		clk,
-		d.canaryOpts...,
-	)
-
+	var clashClient *router.Client
 	if cfg.Router.ClashURL != "" && d.routerMonitor == nil {
-		clashClient := router.NewClient(
+		clashClient = router.NewClient(
 			cfg.Router.ClashURL,
 			cfg.Router.Secret,
 			d.routerHTTPClient,
@@ -263,6 +253,26 @@ func New(
 			clk,
 		)
 	}
+
+	canaryOpts := []canary.Option{
+		canary.WithRouterOnline(func() bool {
+			return d.routerMonitor != nil && d.routerMonitor.Snapshot().State == router.StateOnline
+		}),
+	}
+	canaryOpts = append(
+		canaryOpts,
+		d.canaryOpts...,
+	)
+	d.canaryMonitor = canary.NewMonitor(
+		cfg.Canaries,
+		hostProbe,
+		func() []host.LocalVPN {
+			return collector.Snapshot().LocalVPNs
+		},
+		store,
+		clk,
+		canaryOpts...,
+	)
 
 	resolverOpts := []egress.ResolverOption{
 		egress.WithCacheTTL(cfg.Egress.CacheTTL),
@@ -301,7 +311,7 @@ func New(
 		func() []host.LocalVPN {
 			return collector.Snapshot().LocalVPNs
 		},
-		d.RouterClient(),
+		clashClient,
 		routerSnapFn,
 		store,
 		clk,
@@ -330,7 +340,7 @@ func New(
 		trace.Dependencies{
 			HostProbe:      hostProbe,
 			HostSnapshot:   collector.Snapshot,
-			RouterClient:   d.RouterClient(),
+			RouterClient:   clashClient,
 			RouterSnapshot: routerSnapFn,
 			EgressResolver: d.egressResolver,
 			EgressSnapshot: func() *egress.Snapshot {
@@ -352,54 +362,6 @@ func New(
 // Handler returns the daemon's HTTP handler for serving or httptest.NewServer.
 func (d *Daemon) Handler() http.Handler {
 	return d.mux
-}
-
-// Events returns the daemon's Event store.
-func (d *Daemon) Events() events.Store {
-	return d.events
-}
-
-// HostCollector returns the host network collector.
-func (d *Daemon) HostCollector() *host.Collector {
-	return d.hostCollector
-}
-
-// CanaryMonitor returns the Canary website monitor.
-func (d *Daemon) CanaryMonitor() *canary.Monitor {
-	return d.canaryMonitor
-}
-
-// RouterMonitor returns the router Outbound monitor (nil if ClashURL is empty).
-func (d *Daemon) RouterMonitor() *router.Monitor {
-	return d.routerMonitor
-}
-
-// RouterClient returns the router Clash API client (nil if ClashURL is empty).
-func (d *Daemon) RouterClient() *router.Client {
-	if d.routerMonitor == nil {
-		return nil
-	}
-	return d.routerMonitor.Client()
-}
-
-// NetProbe returns the network-edge probe seam used by the daemon.
-func (d *Daemon) NetProbe() netprobe.NetProbe {
-	return d.netProbe
-}
-
-// EgressResolver returns the daemon's cached Egress GeoIP resolver.
-func (d *Daemon) EgressResolver() *egress.Resolver {
-	return d.egressResolver
-}
-
-// EgressMonitor returns the daemon's Egress and Outbound Endpoint monitor.
-func (d *Daemon) EgressMonitor() *egress.Monitor {
-	return d.egressMonitor
-}
-
-// TraceEngine returns the daemon's on-demand Domain Trace engine.
-func (d *Daemon) TraceEngine() *trace.Engine {
-	return d.traceEngine
 }
 
 // PollOnce executes one synchronous polling cycle across host, router, Canary, and Egress monitors.
@@ -495,6 +457,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		defer canaryTicker.Stop()
 
 		go func() {
+			d.canaryMonitor.Poll(ctx)
 			for {
 				select {
 				case <-ctx.Done():

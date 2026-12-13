@@ -48,6 +48,16 @@ func WithSlowThreshold(threshold time.Duration) Option {
 	}
 }
 
+// WithRouterOnline configures a callback reporting whether the OpenWrt router is currently ONLINE.
+// When set, expected_via="router" only matches physical-interface traffic while the router is ONLINE.
+func WithRouterOnline(fn func() bool) Option {
+	return func(m *Monitor) {
+		if fn != nil {
+			m.routerOnline = fn
+		}
+	}
+}
+
 type targetState struct {
 	initialized   bool
 	status        Status
@@ -59,6 +69,7 @@ type Monitor struct {
 	targets       []config.CanaryConfig
 	hostProbe     host.HostProbe
 	localVPNs     func() []host.LocalVPN
+	routerOnline  func() bool
 	store         events.Store
 	clock         clock.Clock
 	httpClient    *http.Client
@@ -87,6 +98,7 @@ func NewMonitor(
 		targets:       slices.Clone(targets),
 		hostProbe:     hostProbe,
 		localVPNs:     localVPNs,
+		routerOnline:  nil,
 		store:         store,
 		clock:         clk,
 		httpClient:    defaultClient,
@@ -128,21 +140,13 @@ func (m *Monitor) Poll(ctx context.Context) []Result {
 	)
 	var wg sync.WaitGroup
 	for i, target := range m.targets {
-		wg.Add(1)
-		go func(
-			idx int,
-			cfg config.CanaryConfig,
-		) {
-			defer wg.Done()
-			results[idx] = m.checkTarget(
+		wg.Go(func() {
+			results[i] = m.checkTarget(
 				ctx,
-				cfg,
+				target,
 				vpns,
 			)
-		}(
-			i,
-			target,
-		)
+		})
 	}
 	wg.Wait()
 
@@ -292,7 +296,7 @@ func (m *Monitor) checkTarget(
 			Interface:    "",
 			Via:          "",
 			ExpectedVia:  target.ExpectedVia,
-			FailureStage: "http",
+			FailureStage: StageHTTP,
 			Error:        errMsg,
 			CheckedAt:    now,
 		}
@@ -335,7 +339,7 @@ func (m *Monitor) checkTarget(
 
 	if statusCode >= http.StatusBadRequest {
 		res.Status = StatusFail
-		res.FailureStage = "http"
+		res.FailureStage = StageHTTP
 		res.Error = fmt.Sprintf(
 			"HTTP %d",
 			statusCode,
@@ -347,6 +351,7 @@ func (m *Monitor) checkTarget(
 		target.ExpectedVia,
 		via,
 		iface,
+		m.routerOnline,
 	) {
 		res.Status = StatusWrongRoute
 		return res
@@ -367,6 +372,7 @@ func matchesExpectedVia(
 	expectedVia string,
 	actualVia string,
 	iface string,
+	routerOnline func() bool,
 ) bool {
 	expected := strings.ToLower(strings.TrimSpace(expectedVia))
 	if expected == "" {
@@ -374,8 +380,13 @@ func matchesExpectedVia(
 	}
 
 	switch expected {
-	case "direct", "router":
-		return actualVia == "direct"
+	case "direct":
+		return actualVia == "direct" || actualVia == "router"
+	case "router":
+		if routerOnline != nil {
+			return actualVia == "router"
+		}
+		return actualVia == "direct" || actualVia == "router"
 	case "netbird":
 		return actualVia == "netbird"
 	case "amnezia":
@@ -410,12 +421,14 @@ func (m *Monitor) resolveRoute(
 	return route.Interface, classifyVia(
 		route.Interface,
 		vpns,
+		m.routerOnline,
 	)
 }
 
 func classifyVia(
 	iface string,
 	vpns []host.LocalVPN,
+	routerOnline func() bool,
 ) string {
 	for _, vpn := range vpns {
 		if vpn.Interface == iface {
@@ -437,13 +450,17 @@ func classifyVia(
 		return "unknown_vpn"
 	}
 
+	if routerOnline != nil && routerOnline() {
+		return "router"
+	}
+
 	return "direct"
 }
 
 func (m *Monitor) doProbeRequest(
 	ctx context.Context,
 	rawURL string,
-) (int, string, error) {
+) (int, FailureStage, error) {
 	statusCode, stage, err := m.doSingleRequest(
 		ctx,
 		http.MethodHead,
@@ -468,10 +485,10 @@ func (m *Monitor) doSingleRequest(
 	ctx context.Context,
 	method string,
 	rawURL string,
-) (int, string, error) {
+) (int, FailureStage, error) {
 	var stageMu sync.Mutex
-	stage := "http"
-	setStage := func(s string) {
+	stage := StageHTTP
+	setStage := func(s FailureStage) {
 		stageMu.Lock()
 		stage = s
 		stageMu.Unlock()
@@ -480,16 +497,16 @@ func (m *Monitor) doSingleRequest(
 	//nolint:exhaustruct
 	trace := &httptrace.ClientTrace{
 		DNSStart: func(_ httptrace.DNSStartInfo) {
-			setStage("dns")
+			setStage(StageDNS)
 		},
 		ConnectStart: func(_, _ string) {
-			setStage("tcp")
+			setStage(StageTCP)
 		},
 		TLSHandshakeStart: func() {
-			setStage("tls")
+			setStage(StageTLS)
 		},
 		WroteRequest: func(_ httptrace.WroteRequestInfo) {
-			setStage("http")
+			setStage(StageHTTP)
 		},
 	}
 
@@ -501,7 +518,7 @@ func (m *Monitor) doSingleRequest(
 		nil,
 	)
 	if err != nil {
-		return 0, "http", err
+		return 0, StageHTTP, err
 	}
 
 	resp, err := m.httpClient.Do(req)
@@ -531,28 +548,23 @@ func (m *Monitor) doSingleRequest(
 
 func classifyErrorStage(
 	err error,
-	traceStage string,
-) string {
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return "dns"
+	traceStage FailureStage,
+) FailureStage {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return StageDNS
 	}
 
-	var tlsRecordErr tls.RecordHeaderError
-	var unknownAuthErr x509.UnknownAuthorityError
-	var certInvalidErr x509.CertificateInvalidError
-	var hostErr x509.HostnameError
-	if errors.As(err, &tlsRecordErr) ||
-		errors.As(err, &unknownAuthErr) ||
-		errors.As(err, &certInvalidErr) ||
-		errors.As(err, &hostErr) {
-		return "tls"
+	_, isTLSRecord := errors.AsType[tls.RecordHeaderError](err)
+	_, isUnknownAuth := errors.AsType[x509.UnknownAuthorityError](err)
+	_, isCertInvalid := errors.AsType[x509.CertificateInvalidError](err)
+	_, isHostErr := errors.AsType[x509.HostnameError](err)
+	if isTLSRecord || isUnknownAuth || isCertInvalid || isHostErr {
+		return StageTLS
 	}
 
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
 		if opErr.Op == "dial" || opErr.Op == "connect" {
-			return "tcp"
+			return StageTCP
 		}
 	}
 
@@ -564,12 +576,12 @@ func classifyErrorStage(
 		lower,
 		"x509:",
 	) {
-		return "tls"
+		return StageTLS
 	}
 
 	if traceStage != "" {
 		return traceStage
 	}
 
-	return "http"
+	return StageHTTP
 }

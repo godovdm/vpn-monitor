@@ -12,6 +12,16 @@ const (
 	StatusFail       Status = "FAIL"
 )
 
+// FailureStage identifies the network stage where a Canary check failed.
+type FailureStage string
+
+const (
+	StageDNS  FailureStage = "dns"
+	StageTCP  FailureStage = "tcp"
+	StageTLS  FailureStage = "tls"
+	StageHTTP FailureStage = "http"
+)
+
 // Result holds the latest probe outcome for a single configured Canary target.
 type Result struct {
 	Name         string        `json:"name"`
@@ -22,7 +32,7 @@ type Result struct {
 	Interface    string        `json:"interface,omitempty"`
 	Via          string        `json:"via,omitempty"`
 	ExpectedVia  string        `json:"expected_via,omitempty"`
-	FailureStage string        `json:"failure_stage,omitempty"`
+	FailureStage FailureStage  `json:"failure_stage,omitempty"`
 	Error        string        `json:"error,omitempty"`
 	CheckedAt    time.Time     `json:"checked_at"`
 }

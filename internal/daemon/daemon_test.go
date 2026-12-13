@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -555,6 +556,135 @@ func TestDaemonStatusIncludesRouterOnlineAndOfflineDegradation(t *testing.T) {
 		t.Errorf(
 			"events = %+v, want 1 router.offline event",
 			evs,
+		)
+	}
+}
+
+func TestDaemonRunPerformsInitialCanaryPoll(t *testing.T) {
+	t.Parallel()
+
+	canarySrv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		_ *http.Request,
+	) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer canarySrv.Close()
+
+	ln, err := net.Listen(
+		"tcp",
+		"127.0.0.1:0",
+	)
+	if err != nil {
+		t.Fatalf(
+			"net.Listen error: %v",
+			err,
+		)
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		t.Fatalf("unexpected listener address type %T", ln.Addr())
+	}
+	port := tcpAddr.Port
+	_ = ln.Close()
+
+	clk := clock.NewFake(time.Date(
+		2026,
+		time.March,
+		15,
+		18,
+		0,
+		0,
+		0,
+		time.UTC,
+	))
+	store := events.NewRingStore(50)
+	probe := &stubHostProbe{
+		interfaces: []host.Interface{
+			{
+				Name:       "en0",
+				IPv4:       []string{"192.168.2.50"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+		},
+		defaultRoute: host.Route{
+			Interface: "en0",
+			Gateway:   "192.168.2.1",
+		},
+		dnsServers: []string{"192.168.2.1"},
+		processes:  nil,
+	}
+
+	cfg := config.Default()
+	cfg.Daemon.Host = "127.0.0.1"
+	cfg.Daemon.Port = port
+	cfg.Router.ClashURL = ""
+	cfg.CanaryPollInterval = 60 * time.Second
+	cfg.Canaries = []config.CanaryConfig{
+		{
+			Name:          "startup-canary",
+			URL:           canarySrv.URL,
+			ExpectedVia:   "direct",
+			SlowThreshold: 500 * time.Millisecond,
+		},
+	}
+
+	d := daemon.New(
+		cfg,
+		probe,
+		store,
+		clk,
+		daemon.WithCanaryHTTPClient(canarySrv.Client()),
+	)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runErrCh := make(
+		chan error,
+		1,
+	)
+	go func() {
+		runErrCh <- d.Run(runCtx)
+	}()
+
+	client := api.NewClient(
+		cfg.Daemon.BaseURL(),
+		nil,
+	)
+
+	deadline := time.Now().Add(3 * time.Second)
+	var lastStatus api.StatusResponse
+	for time.Now().Before(deadline) {
+		status, statusErr := client.Status(context.Background())
+		if statusErr == nil && len(status.Canaries) == 1 {
+			lastStatus = status
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	if runErr := <-runErrCh; runErr != nil {
+		t.Fatalf(
+			"daemon.Run() returned unexpected error: %v",
+			runErr,
+		)
+	}
+
+	if len(lastStatus.Canaries) != 1 {
+		t.Fatalf(
+			"expected initial canary poll on startup without advancing clock, got %+v",
+			lastStatus.Canaries,
+		)
+	}
+	if lastStatus.Canaries[0].Name != "startup-canary" || lastStatus.Canaries[0].Status != canary.StatusOK {
+		t.Errorf(
+			"Canaries[0] = %+v, want startup-canary OK",
+			lastStatus.Canaries[0],
 		)
 	}
 }
