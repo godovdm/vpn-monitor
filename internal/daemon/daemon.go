@@ -16,6 +16,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/config"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/router"
 )
 
 const (
@@ -74,20 +75,29 @@ func WithCanaryHTTPClient(client *http.Client) Option {
 	}
 }
 
-// Daemon runs background network monitors and serves the local HTTP/SSE API.
-type Daemon struct {
-	cfg           config.Config
-	clock         clock.Clock
-	events        events.Store
-	hostCollector *host.Collector
-	canaryMonitor *canary.Monitor
-	canaryOpts    []canary.Option
-	mux           *http.ServeMux
-	version       string
-	enrichers     []StatusEnricher
+// WithRouterHTTPClient injects a custom http.Client for the router Clash API client.
+func WithRouterHTTPClient(hc *http.Client) Option {
+	return func(d *Daemon) {
+		d.routerHTTPClient = hc
+	}
 }
 
-// New constructs a Daemon with its host collector, canary monitor, event store, and HTTP routes.
+// Daemon runs background network monitors and serves the local HTTP/SSE API.
+type Daemon struct {
+	cfg              config.Config
+	clock            clock.Clock
+	events           events.Store
+	hostCollector    *host.Collector
+	routerMonitor    *router.Monitor
+	routerHTTPClient *http.Client
+	canaryMonitor    *canary.Monitor
+	canaryOpts       []canary.Option
+	mux              *http.ServeMux
+	version          string
+	enrichers        []StatusEnricher
+}
+
+// New constructs a Daemon with its host collector, router monitor, canary monitor, event store, and HTTP routes.
 func New(
 	cfg config.Config,
 	hostProbe host.HostProbe,
@@ -102,15 +112,17 @@ func New(
 	)
 
 	d := &Daemon{
-		cfg:           cfg,
-		clock:         clk,
-		events:        store,
-		hostCollector: collector,
-		canaryMonitor: nil,
-		canaryOpts:    nil,
-		mux:           http.NewServeMux(),
-		version:       api.Version,
-		enrichers:     nil,
+		cfg:              cfg,
+		clock:            clk,
+		events:           store,
+		hostCollector:    collector,
+		routerMonitor:    nil,
+		routerHTTPClient: nil,
+		canaryMonitor:    nil,
+		canaryOpts:       nil,
+		mux:              http.NewServeMux(),
+		version:          api.Version,
+		enrichers:        nil,
 	}
 
 	d.mux.HandleFunc(
@@ -145,6 +157,24 @@ func New(
 		d.canaryOpts...,
 	)
 
+	if cfg.Router.ClashURL != "" && d.routerMonitor == nil {
+		clashClient := router.NewClient(
+			cfg.Router.ClashURL,
+			cfg.Router.Secret,
+			d.routerHTTPClient,
+		)
+		d.routerMonitor = router.NewMonitor(
+			clashClient,
+			router.MonitorConfig{
+				DelayTestURL:  cfg.Router.DelayTestURL,
+				DelayTimeout:  cfg.Router.DelayTimeout,
+				SlowThreshold: cfg.Router.SlowThreshold,
+			},
+			store,
+			clk,
+		)
+	}
+
 	return d
 }
 
@@ -168,11 +198,28 @@ func (d *Daemon) CanaryMonitor() *canary.Monitor {
 	return d.canaryMonitor
 }
 
-// PollOnce executes one synchronous polling cycle across host and Canary monitors.
+// RouterMonitor returns the router Outbound monitor (nil if ClashURL is empty).
+func (d *Daemon) RouterMonitor() *router.Monitor {
+	return d.routerMonitor
+}
+
+// RouterClient returns the router Clash API client (nil if ClashURL is empty).
+func (d *Daemon) RouterClient() *router.Client {
+	if d.routerMonitor == nil {
+		return nil
+	}
+	return d.routerMonitor.Client()
+}
+
+// PollOnce executes one synchronous polling cycle across host, router, and Canary monitors.
 func (d *Daemon) PollOnce(ctx context.Context) error {
 	_, err := d.hostCollector.Poll(ctx)
 	if err != nil {
 		return err
+	}
+
+	if d.routerMonitor != nil {
+		_ = d.routerMonitor.Poll(ctx)
 	}
 
 	if d.canaryMonitor != nil {
@@ -184,8 +231,8 @@ func (d *Daemon) PollOnce(ctx context.Context) error {
 
 // Run performs an initial poll, starts background polling, and serves HTTP until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	// Best-effort initial snapshot so the first /api/v1/status call has data immediately.
-	_ = d.PollOnce(ctx)
+	// Best-effort initial host snapshot so the first /api/v1/status call has data immediately.
+	_, _ = d.hostCollector.Poll(ctx)
 
 	pollInterval := d.cfg.Daemon.HostPollInterval
 	if pollInterval <= 0 {
@@ -205,6 +252,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		}
 	}()
+
+	if d.routerMonitor != nil {
+		routerInterval := d.cfg.Router.PollInterval
+		if routerInterval <= 0 {
+			routerInterval = 30 * time.Second
+		}
+
+		routerTicker := d.clock.NewTicker(routerInterval)
+		defer routerTicker.Stop()
+
+		go func() {
+			_ = d.routerMonitor.Poll(ctx)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-routerTicker.C():
+					_ = d.routerMonitor.Poll(ctx)
+				}
+			}
+		}()
+	}
 
 	if d.canaryMonitor != nil && len(d.cfg.Canaries) > 0 {
 		canaryInterval := d.cfg.CanaryPollInterval
@@ -275,6 +344,12 @@ func (d *Daemon) handleStatus(
 	w http.ResponseWriter,
 	_ *http.Request,
 ) {
+	var routerSnap *router.Snapshot
+	if d.routerMonitor != nil {
+		snap := d.routerMonitor.Snapshot()
+		routerSnap = &snap
+	}
+
 	var canaries []canary.Result
 	if d.canaryMonitor != nil {
 		canaries = d.canaryMonitor.Snapshot()
@@ -284,7 +359,7 @@ func (d *Daemon) handleStatus(
 		Version:   d.version,
 		Timestamp: d.clock.Now(),
 		Host:      d.hostCollector.Snapshot(),
-		Router:    nil,
+		Router:    routerSnap,
 		Canaries:  canaries,
 	}
 	for _, enrich := range d.enrichers {

@@ -18,6 +18,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/daemon"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/router"
 )
 
 type fakeHostProbe struct {
@@ -94,8 +95,11 @@ func newTestDaemonServer(t *testing.T) *httptest.Server {
 		processes:  []string{"/usr/local/bin/netbird"},
 	}
 
+	cfg := config.Default()
+	cfg.Router.ClashURL = ""
+
 	d := daemon.New(
-		config.Default(),
+		cfg,
 		probe,
 		store,
 		clk,
@@ -305,6 +309,7 @@ func TestCLIStatusRendersCanaryTableAndJSON(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.Router.ClashURL = ""
 	cfg.Canaries = []config.CanaryConfig{
 		{
 			Name:          "corp",
@@ -426,5 +431,280 @@ func TestCLIStatusRendersCanaryTableAndJSON(t *testing.T) {
 			"unexpected canary statuses: %+v",
 			parsed.Canaries,
 		)
+	}
+}
+
+func TestCLIStatusRouterOnlineTableAndJSON(t *testing.T) {
+	t.Parallel()
+
+	clashSrv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		w.Header().Set(
+			"Content-Type",
+			"application/json",
+		)
+		switch r.URL.Path {
+		case "/proxies":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"proxies": map[string]any{
+					"MAIN-out": map[string]any{
+						"name":  "MAIN-out",
+						"type":  "VLESS",
+						"alive": true,
+					},
+					"RUSSIA-out": map[string]any{
+						"name":  "RUSSIA-out",
+						"type":  "Selector",
+						"alive": true,
+					},
+					"US-out": map[string]any{
+						"name":  "US-out",
+						"type":  "VLESS",
+						"alive": false,
+					},
+					"direct": map[string]any{
+						"name": "direct",
+						"type": "Direct",
+					},
+				},
+			})
+		case "/proxies/MAIN-out/delay":
+			_ = json.NewEncoder(w).Encode(map[string]any{"delay": 45})
+		case "/proxies/RUSSIA-out/delay":
+			_ = json.NewEncoder(w).Encode(map[string]any{"delay": 650})
+		case "/proxies/US-out/delay":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "timeout"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer clashSrv.Close()
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		15,
+		0,
+		0,
+		0,
+		time.UTC,
+	)
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(50)
+	probe := &fakeHostProbe{
+		interfaces: []host.Interface{
+			{
+				Name:       "en0",
+				IPv4:       []string{"192.168.1.42"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+		},
+		defaultRoute: host.Route{
+			Interface: "en0",
+			Gateway:   "192.168.1.1",
+		},
+		dnsServers: []string{"192.168.2.1"},
+		processes:  nil,
+	}
+
+	cfg := config.Default()
+	cfg.Router.ClashURL = clashSrv.URL
+
+	d := daemon.New(
+		cfg,
+		probe,
+		store,
+		clk,
+		daemon.WithRouterHTTPClient(clashSrv.Client()),
+	)
+	// Two polls so US-out transitions to DEAD via anti-flapping.
+	_ = d.PollOnce(context.Background())
+	clk.Advance(30 * time.Second)
+	_ = d.PollOnce(context.Background())
+
+	daemonSrv := httptest.NewServer(d.Handler())
+	defer daemonSrv.Close()
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := cli.Run(
+		context.Background(),
+		[]string{"status", "--server", daemonSrv.URL},
+		&stdout,
+		&stderr,
+	)
+	if code != 0 {
+		t.Fatalf(
+			"Run(status) exit code = %d, stderr = %q",
+			code,
+			stderr.String(),
+		)
+	}
+
+	out := stdout.String()
+	for _, want := range []string{
+		"ONLINE",
+		"MAIN-out",
+		"OK",
+		"45ms",
+		"RUSSIA-out",
+		"SLOW",
+		"650ms",
+		"US-out",
+		"DEAD",
+		"2026-03-15T15:00:30Z",
+	} {
+		if !strings.Contains(
+			out,
+			want,
+		) {
+			t.Errorf(
+				"status output missing %q:\n%s",
+				want,
+				out,
+			)
+		}
+	}
+	if strings.Contains(
+		out,
+		"direct",
+	) {
+		t.Errorf(
+			"status output should exclude Direct outbound:\n%s",
+			out,
+		)
+	}
+
+	var jsonOut bytes.Buffer
+	var jsonErr bytes.Buffer
+	code = cli.Run(
+		context.Background(),
+		[]string{"status", "--json", "--server", daemonSrv.URL},
+		&jsonOut,
+		&jsonErr,
+	)
+	if code != 0 {
+		t.Fatalf(
+			"Run(status --json) exit code = %d, stderr = %q",
+			code,
+			jsonErr.String(),
+		)
+	}
+
+	var parsed api.StatusResponse
+	if err := json.Unmarshal(
+		jsonOut.Bytes(),
+		&parsed,
+	); err != nil {
+		t.Fatalf(
+			"invalid JSON output: %v",
+			err,
+		)
+	}
+	if parsed.Router == nil || parsed.Router.State != router.StateOnline {
+		t.Fatalf(
+			"parsed.Router = %+v, want ONLINE",
+			parsed.Router,
+		)
+	}
+	if len(parsed.Router.Outbounds) != 3 {
+		t.Errorf(
+			"len(parsed.Router.Outbounds) = %d, want 3",
+			len(parsed.Router.Outbounds),
+		)
+	}
+}
+
+func TestCLIStatusRouterOffline(t *testing.T) {
+	t.Parallel()
+
+	closedClash := httptest.NewServer(nil)
+	closedURL := closedClash.URL
+	closedClash.Close()
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		15,
+		0,
+		0,
+		0,
+		time.UTC,
+	)
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(50)
+	probe := &fakeHostProbe{
+		interfaces: []host.Interface{
+			{
+				Name:       "en0",
+				IPv4:       []string{"192.168.1.42"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+		},
+		defaultRoute: host.Route{
+			Interface: "en0",
+			Gateway:   "192.168.1.1",
+		},
+		dnsServers: []string{"1.1.1.1"},
+		processes:  nil,
+	}
+
+	cfg := config.Default()
+	cfg.Router.ClashURL = closedURL
+
+	d := daemon.New(
+		cfg,
+		probe,
+		store,
+		clk,
+	)
+	_ = d.PollOnce(context.Background())
+
+	daemonSrv := httptest.NewServer(d.Handler())
+	defer daemonSrv.Close()
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := cli.Run(
+		context.Background(),
+		[]string{"status", "--server", daemonSrv.URL},
+		&stdout,
+		&stderr,
+	)
+	if code != 0 {
+		t.Fatalf(
+			"Run(status) exit code = %d, stderr = %q",
+			code,
+			stderr.String(),
+		)
+	}
+
+	out := stdout.String()
+	for _, want := range []string{
+		"en0",
+		"192.168.1.42",
+		"OFFLINE",
+	} {
+		if !strings.Contains(
+			out,
+			want,
+		) {
+			t.Errorf(
+				"status output missing %q:\n%s",
+				want,
+				out,
+			)
+		}
 	}
 }

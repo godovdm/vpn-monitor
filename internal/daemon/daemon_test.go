@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/daemon"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/router"
 )
 
 type stubHostProbe struct {
@@ -92,8 +94,11 @@ func TestDaemonStatusAndHealthHTTPAPI(t *testing.T) {
 		processes:  []string{"/usr/local/bin/netbird"},
 	}
 
+	cfg := config.Default()
+	cfg.Router.ClashURL = ""
+
 	d := daemon.New(
-		config.Default(),
+		cfg,
 		probe,
 		store,
 		clk,
@@ -277,6 +282,7 @@ func TestDaemonStatusIncludesCanariesAndEmitsEvents(t *testing.T) {
 	}
 
 	cfg := config.Default()
+	cfg.Router.ClashURL = ""
 	cfg.Canaries = []config.CanaryConfig{
 		{
 			Name:          "corp",
@@ -369,6 +375,185 @@ func TestDaemonStatusIncludesCanariesAndEmitsEvents(t *testing.T) {
 	if len(evs) != 1 || evs[0].Type != events.TypeCanaryDown || evs[0].Target != "corp" {
 		t.Errorf(
 			"events = %+v, want 1 canary.down event for corp",
+			evs,
+		)
+	}
+}
+
+func TestDaemonStatusIncludesRouterOnlineAndOfflineDegradation(t *testing.T) {
+	t.Parallel()
+
+	var gotAuth string
+	clashSrv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set(
+			"Content-Type",
+			"application/json",
+		)
+		switch r.URL.Path {
+		case "/proxies":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"proxies": map[string]any{
+					"MAIN-out": map[string]any{
+						"name":  "MAIN-out",
+						"type":  "VLESS",
+						"alive": true,
+					},
+					"RUSSIA-out": map[string]any{
+						"name":  "RUSSIA-out",
+						"type":  "Selector",
+						"alive": true,
+					},
+					"direct": map[string]any{
+						"name": "direct",
+						"type": "Direct",
+					},
+				},
+			})
+		case "/proxies/MAIN-out/delay":
+			_ = json.NewEncoder(w).Encode(map[string]any{"delay": 80})
+		case "/proxies/RUSSIA-out/delay":
+			_ = json.NewEncoder(w).Encode(map[string]any{"delay": 620})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer clashSrv.Close()
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		16,
+		0,
+		0,
+		0,
+		time.UTC,
+	)
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(100)
+	probe := &stubHostProbe{
+		interfaces: []host.Interface{
+			{
+				Name:       "en0",
+				IPv4:       []string{"192.168.1.42"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+		},
+		defaultRoute: host.Route{
+			Interface: "en0",
+			Gateway:   "192.168.1.1",
+		},
+		dnsServers: []string{"192.168.2.1"},
+		processes:  nil,
+	}
+
+	cfg := config.Default()
+	cfg.Router.ClashURL = clashSrv.URL
+	cfg.Router.Secret = "my-secret"
+
+	d := daemon.New(
+		cfg,
+		probe,
+		store,
+		clk,
+		daemon.WithRouterHTTPClient(clashSrv.Client()),
+	)
+	if err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf(
+			"PollOnce() error: %v",
+			err,
+		)
+	}
+
+	daemonSrv := httptest.NewServer(d.Handler())
+	defer daemonSrv.Close()
+
+	client := api.NewClient(
+		daemonSrv.URL,
+		daemonSrv.Client(),
+	)
+
+	status, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf(
+			"Status() error: %v",
+			err,
+		)
+	}
+	if gotAuth != "Bearer my-secret" {
+		t.Errorf(
+			"Clash Authorization header = %q, want Bearer my-secret",
+			gotAuth,
+		)
+	}
+	if status.Router == nil {
+		t.Fatal("expected status.Router to be populated, got nil")
+	}
+	if status.Router.State != router.StateOnline {
+		t.Fatalf(
+			"status.Router.State = %q, want ONLINE",
+			status.Router.State,
+		)
+	}
+	if len(status.Router.Outbounds) != 2 {
+		t.Fatalf(
+			"len(status.Router.Outbounds) = %d, want 2",
+			len(status.Router.Outbounds),
+		)
+	}
+	if status.Router.Outbounds[0].Name != "MAIN-out" || status.Router.Outbounds[0].Status != router.OutboundOK {
+		t.Errorf(
+			"Outbounds[0] = %+v, want MAIN-out OK",
+			status.Router.Outbounds[0],
+		)
+	}
+	if status.Router.Outbounds[1].Name != "RUSSIA-out" || status.Router.Outbounds[1].Status != router.OutboundSLOW {
+		t.Errorf(
+			"Outbounds[1] = %+v, want RUSSIA-out SLOW",
+			status.Router.Outbounds[1],
+		)
+	}
+
+	// Simulate router becoming unreachable (leaving home network).
+	clashSrv.Close()
+	clk.Advance(30 * time.Second)
+	if err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf(
+			"PollOnce() while router offline should not fail: %v",
+			err,
+		)
+	}
+
+	statusOffline, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf(
+			"Status() while router offline error: %v",
+			err,
+		)
+	}
+	if statusOffline.Router == nil || statusOffline.Router.State != router.StateOffline {
+		t.Fatalf(
+			"statusOffline.Router = %+v, want OFFLINE",
+			statusOffline.Router,
+		)
+	}
+	if statusOffline.Host.DefaultRoute.Interface != "en0" {
+		t.Errorf(
+			"Host status degraded unexpectedly when router offline: %+v",
+			statusOffline.Host,
+		)
+	}
+
+	evs := store.List(0)
+	if len(evs) != 1 || evs[0].Type != events.TypeRouterOffline {
+		t.Errorf(
+			"events = %+v, want 1 router.offline event",
 			evs,
 		)
 	}

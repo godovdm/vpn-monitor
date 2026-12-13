@@ -18,6 +18,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/daemon"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/router"
 	"github.com/godovdm/vpn-monitor/internal/service"
 )
 
@@ -519,12 +520,118 @@ func renderStatus(
 		formatDNS(status.Host.DNSServers),
 	)
 
+	if status.Router != nil {
+		renderRouterStatus(
+			w,
+			status.Router,
+		)
+	}
+
 	if len(status.Canaries) > 0 {
 		renderCanaries(
 			w,
 			status.Canaries,
 		)
 	}
+}
+
+func renderRouterStatus(
+	w io.Writer,
+	r *router.Snapshot,
+) {
+	_, _ = fmt.Fprintln(
+		w,
+		"",
+	)
+	_, _ = fmt.Fprintln(
+		w,
+		"Router (podkop)",
+	)
+
+	if r.State != router.StateOnline {
+		if r.LastError != "" {
+			_, _ = fmt.Fprintf(
+				w,
+				"  Status:        %s (%s)\n",
+				r.State,
+				r.LastError,
+			)
+		} else {
+			_, _ = fmt.Fprintf(
+				w,
+				"  Status:        %s\n",
+				r.State,
+			)
+		}
+		return
+	}
+
+	_, _ = fmt.Fprintf(
+		w,
+		"  Status:        %s (%s)\n",
+		r.State,
+		r.ClashURL,
+	)
+
+	if len(r.Outbounds) == 0 {
+		_, _ = fmt.Fprintln(
+			w,
+			"  Outbounds:     none",
+		)
+		return
+	}
+
+	tw := tabwriter.NewWriter(
+		w,
+		0,
+		0,
+		2,
+		' ',
+		0,
+	)
+	_, _ = fmt.Fprintln(
+		tw,
+		"  OUTBOUND\tSTATUS\tLATENCY\tLAST FAILURE",
+	)
+	for _, ob := range r.Outbounds {
+		_, _ = fmt.Fprintf(
+			tw,
+			"  %s\t%s\t%s\t%s\n",
+			ob.Name,
+			ob.Status,
+			formatOutboundLatency(ob),
+			formatLastFailure(ob),
+		)
+	}
+	_ = tw.Flush()
+}
+
+func formatOutboundLatency(ob router.Outbound) string {
+	if ob.LatencyMs <= 0 {
+		return "-"
+	}
+
+	return fmt.Sprintf(
+		"%dms",
+		ob.LatencyMs,
+	)
+}
+
+func formatLastFailure(ob router.Outbound) string {
+	if ob.LastFailure == nil {
+		return "-"
+	}
+
+	ts := ob.LastFailure.UTC().Format(time.RFC3339)
+	if ob.LastError != "" {
+		return fmt.Sprintf(
+			"%s (%s)",
+			ts,
+			ob.LastError,
+		)
+	}
+
+	return ts
 }
 
 func renderCanaries(
@@ -554,14 +661,14 @@ func renderCanaries(
 			"  %s\t%s\t%s\t%s\n",
 			c.Name,
 			c.Status,
-			formatLatency(c.Latency),
+			formatCanaryLatency(c.Latency),
 			formatCanaryDetail(c),
 		)
 	}
 	_ = tw.Flush()
 }
 
-func formatLatency(d time.Duration) string {
+func formatCanaryLatency(d time.Duration) string {
 	if d <= 0 {
 		return "-"
 	}
