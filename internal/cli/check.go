@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -101,12 +100,10 @@ func runCheck(
 	}
 
 	if asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent(
-			"",
-			"  ",
+		return encodeJSON(
+			stdout,
+			res,
 		)
-		return enc.Encode(res)
 	}
 
 	renderCheck(

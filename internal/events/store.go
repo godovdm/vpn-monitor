@@ -88,8 +88,11 @@ func NewRingStore(
 
 	defaultClk := clock.NewReal()
 	store := &RingStore{
-		mu:          sync.RWMutex{},
-		buf:         make([]Event, capacity),
+		mu: sync.RWMutex{},
+		buf: make(
+			[]Event,
+			capacity,
+		),
 		head:        0,
 		count:       0,
 		nextID:      0,

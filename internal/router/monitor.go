@@ -115,28 +115,19 @@ func (m *Monitor) Poll(ctx context.Context) Snapshot {
 
 	var wg sync.WaitGroup
 	for i, proxy := range targets {
-		wg.Add(1)
-		go func(
-			idx int,
-			p Proxy,
-		) {
-			defer wg.Done()
-
+		wg.Go(func() {
 			delayMs, delayErr := m.client.ProxyDelay(
 				ctx,
-				p.Name,
+				proxy.Name,
 				m.cfg.DelayTestURL,
 				m.cfg.DelayTimeout,
 			)
-			results[idx] = delayCheckResult{
-				proxy:   p,
+			results[i] = delayCheckResult{
+				proxy:   proxy,
 				delayMs: delayMs,
 				err:     delayErr,
 			}
-		}(
-			i,
-			proxy,
-		)
+		})
 	}
 	wg.Wait()
 

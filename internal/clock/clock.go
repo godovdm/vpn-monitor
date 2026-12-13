@@ -104,8 +104,11 @@ func (f *FakeClock) NewTicker(d time.Duration) Ticker {
 		clock:    f,
 		interval: d,
 		next:     f.now.Add(d),
-		ch:       make(chan time.Time, 1),
-		stopped:  false,
+		ch: make(
+			chan time.Time,
+			1,
+		),
+		stopped: false,
 	}
 	f.tickers = append(
 		f.tickers,

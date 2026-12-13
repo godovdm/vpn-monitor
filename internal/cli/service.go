@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -295,19 +294,6 @@ func runServiceStatus(
 	)
 
 	return nil
-}
-
-func encodeJSON(
-	w io.Writer,
-	v any,
-) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent(
-		"",
-		"  ",
-	)
-
-	return enc.Encode(v)
 }
 
 func printServiceUsage(w io.Writer) {
