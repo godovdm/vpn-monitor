@@ -518,3 +518,219 @@ func TestMonitorAttributesOutboundEgressFromClashConnections(t *testing.T) {
 		)
 	}
 }
+
+func TestMonitorRetainsAttributedRouterEgressAcrossCachedPollsAndInFlightProbe(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		16,
+		30,
+		0,
+		0,
+		time.UTC,
+	)
+
+	var probeActive atomic.Bool
+	var probeObserved atomic.Bool
+	var activeOutbound atomic.Value
+	activeOutbound.Store("MAIN-out")
+
+	ipinfoSrv := httptest.NewServer(
+		http.HandlerFunc(
+			func(
+				w http.ResponseWriter,
+				_ *http.Request,
+			) {
+				probeActive.Store(true)
+				defer probeActive.Store(false)
+
+				// Keep the HTTP probe open briefly so the concurrent Clash /connections
+				// poller observes the active connection before it closes.
+				deadline := time.Now().Add(400 * time.Millisecond)
+				for !probeObserved.Load() && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+
+				w.Header().Set(
+					"Content-Type",
+					"application/json",
+				)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"ip":      "45.83.220.10",
+					"country": "FI",
+					"city":    "Helsinki",
+					"org":     "AS24940 Hetzner",
+				})
+			},
+		),
+	)
+	defer ipinfoSrv.Close()
+
+	clashSrv := httptest.NewServer(
+		http.HandlerFunc(
+			func(
+				w http.ResponseWriter,
+				r *http.Request,
+			) {
+				if r.URL.Path != "/connections" {
+					http.NotFound(
+						w,
+						r,
+					)
+					return
+				}
+				w.Header().Set(
+					"Content-Type",
+					"application/json",
+				)
+
+				// Only report the connection while the ipinfo.io probe is actively in flight.
+				if !probeActive.Load() {
+					_ = json.NewEncoder(w).Encode(router.ConnectionsResponse{
+						DownloadTotal: 0,
+						UploadTotal:   0,
+						Connections:   []router.Connection{},
+					})
+					return
+				}
+
+				probeObserved.Store(true)
+				obName, _ := activeOutbound.Load().(string)
+				_ = json.NewEncoder(w).Encode(router.ConnectionsResponse{
+					DownloadTotal: 1024,
+					UploadTotal:   512,
+					Connections: []router.Connection{
+						{
+							ID: "conn-live",
+							Metadata: router.ConnectionMetadata{
+								Network:         "tcp",
+								Type:            "tproxy",
+								SourceIP:        "192.168.2.213",
+								DestinationIP:   "127.0.0.1",
+								SourcePort:      "54321",
+								DestinationPort: "80",
+								Host:            "127.0.0.1",
+								DNSMode:         "",
+								ProcessPath:     "",
+							},
+							Upload:      100,
+							Download:    200,
+							Start:       now,
+							Chains:      []string{obName, "GLOBAL"},
+							Rule:        "RuleSet",
+							RulePayload: "podkop",
+						},
+					},
+				})
+			},
+		),
+	)
+	defer clashSrv.Close()
+
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(
+		50,
+		events.WithClock(clk),
+	)
+	probe := &fakeNetProbe{
+		mu:         sync.Mutex{},
+		httpCalls:  nil,
+		dialCalls:  nil,
+		httpClient: ipinfoSrv.Client(),
+		dialFn:     nil,
+	}
+
+	resolver := egress.NewResolver(
+		probe,
+		clk,
+		egress.WithIPInfoBaseURL(ipinfoSrv.URL),
+		egress.WithCacheTTL(30*time.Minute),
+	)
+	clashClient := router.NewClient(
+		clashSrv.URL,
+		"",
+		clashSrv.Client(),
+	)
+
+	monitor := egress.NewMonitor(
+		resolver,
+		probe,
+		nil,
+		nil,
+		clashClient,
+		func() *router.Snapshot {
+			return &router.Snapshot{
+				State:    router.StateOnline,
+				ClashURL: clashSrv.URL,
+				Outbounds: []router.Outbound{
+					{
+						Name:                "MAIN-out",
+						Type:                "VLESS",
+						Status:              router.OutboundOK,
+						LatencyMs:           45,
+						ConsecutiveFailures: 0,
+						LastError:           "",
+						LastFailure:         nil,
+						LastChecked:         now,
+					},
+					{
+						Name:                "BACKUP-out",
+						Type:                "VLESS",
+						Status:              router.OutboundOK,
+						LatencyMs:           60,
+						ConsecutiveFailures: 0,
+						LastError:           "",
+						LastFailure:         nil,
+						LastChecked:         now,
+					},
+				},
+				LastError: "",
+				UpdatedAt: now,
+			}
+		},
+		store,
+		clk,
+		egress.WithPhysicalInterface("en0"),
+	)
+
+	// Poll 1: live probe is observed in Clash /connections while in flight.
+	snap1 := monitor.Poll(context.Background())
+	if got, ok := snap1.Outbounds["MAIN-out"]; !ok || got.IP != "45.83.220.10" {
+		t.Fatalf(
+			"Poll 1 Outbounds = %+v, want MAIN-out attributed to 45.83.220.10",
+			snap1.Outbounds,
+		)
+	}
+
+	// Poll 2 (10m later, within 30m cache TTL): ipinfo.io is cached so /connections is empty,
+	// yet previously attributed MAIN-out egress must be retained.
+	clk.Advance(10 * time.Minute)
+	snap2 := monitor.Poll(context.Background())
+	if got, ok := snap2.Outbounds["MAIN-out"]; !ok || got.IP != "45.83.220.10" {
+		t.Fatalf(
+			"Poll 2 (cached) Outbounds = %+v, want MAIN-out retained across cached poll",
+			snap2.Outbounds,
+		)
+	}
+
+	// Poll 3 (after cache invalidation): re-probes and attributes to BACKUP-out.
+	probeObserved.Store(false)
+	activeOutbound.Store("BACKUP-out")
+	resolver.Invalidate()
+	snap3 := monitor.Poll(context.Background())
+	if _, stillOld := snap3.Outbounds["MAIN-out"]; stillOld {
+		t.Errorf(
+			"Poll 3 (post-invalidation) unexpectedly kept stale MAIN-out: %+v",
+			snap3.Outbounds,
+		)
+	}
+	if got, ok := snap3.Outbounds["BACKUP-out"]; !ok || got.IP != "45.83.220.10" {
+		t.Fatalf(
+			"Poll 3 (post-invalidation) Outbounds = %+v, want BACKUP-out attributed to 45.83.220.10",
+			snap3.Outbounds,
+		)
+	}
+}

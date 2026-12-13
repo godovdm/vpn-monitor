@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	defaultPhysicalInterface = "en0"
-	defaultEndpointTimeout   = 5 * time.Second
+	defaultPhysicalInterface   = "en0"
+	defaultEndpointTimeout     = 5 * time.Second
+	attributionConnPollCadence = 25 * time.Millisecond
 )
 
 // MonitorOption customizes an Egress Monitor instance.
@@ -73,9 +74,12 @@ type Monitor struct {
 	endpointTimeout time.Duration
 	lookupIP        func(ctx context.Context, host string) ([]string, error)
 
-	mu       sync.RWMutex
-	states   map[string]endpointState
-	snapshot Snapshot
+	mu                 sync.RWMutex
+	states             map[string]endpointState
+	snapshot           Snapshot
+	attributedOutbound string
+	attributedInfo     Info
+	attributedGen      uint64
 }
 
 // NewMonitor constructs an Egress and Outbound Endpoint Monitor.
@@ -128,6 +132,17 @@ func NewMonitor(
 			Endpoints: nil,
 			UpdatedAt: time.Time{},
 		},
+		attributedOutbound: "",
+		attributedInfo: Info{
+			IP:        "",
+			Country:   "",
+			City:      "",
+			ASN:       "",
+			Org:       "",
+			Source:    "",
+			FetchedAt: time.Time{},
+		},
+		attributedGen: 0,
 	}
 
 	for _, opt := range opts {
@@ -250,24 +265,18 @@ func (m *Monitor) pollEndpoints(ctx context.Context) (map[string]EndpointStatus,
 
 	for _, name := range names {
 		addr := m.endpoints[name]
-		wg.Add(1)
-		go func(
-			outboundName string,
-			endpointAddr string,
-		) {
-			defer wg.Done()
-
+		wg.Go(func() {
 			epStatus := m.probeEndpointTCP(
 				ctx,
-				outboundName,
-				endpointAddr,
+				name,
+				addr,
 			)
 
 			var info Info
 			var hasInfo bool
 			if ip, err := m.resolveEndpointIP(
 				ctx,
-				endpointAddr,
+				addr,
 			); err == nil && ip != "" {
 				if resolved, geoErr := m.resolver.ResolveIP(
 					ctx,
@@ -279,15 +288,12 @@ func (m *Monitor) pollEndpoints(ctx context.Context) (map[string]EndpointStatus,
 			}
 
 			mu.Lock()
-			epStatuses[outboundName] = epStatus
+			epStatuses[name] = epStatus
 			if hasInfo {
-				outbounds[outboundName] = info
+				outbounds[name] = info
 			}
 			mu.Unlock()
-		}(
-			name,
-			addr,
-		)
+		})
 	}
 	wg.Wait()
 
@@ -395,33 +401,112 @@ func (m *Monitor) attributeRouterEgress(
 		}
 	}
 
+	targetHost := strings.ToLower(m.resolver.IPInfoHost())
+	genBefore := m.resolver.Generation()
+
+	m.mu.RLock()
+	prevOutbound := m.attributedOutbound
+	prevInfo := m.attributedInfo
+	prevGen := m.attributedGen
+	m.mu.RUnlock()
+
+	if cachedInfo, ok := m.resolver.CachedForInterface(m.physicalIface); ok {
+		if prevOutbound != "" &&
+			prevGen == genBefore &&
+			prevInfo.FetchedAt.Equal(cachedInfo.FetchedAt) &&
+			prevInfo.IP == cachedInfo.IP {
+			if _, exists := outbounds[prevOutbound]; !exists {
+				outbounds[prevOutbound] = prevInfo
+			}
+			return
+		}
+	}
+
+	// Poll Clash /connections concurrently while the ipinfo.io probe is in flight so
+	// short-lived HTTP connections are observed before they close on the router.
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	var liveMatch string
+	var pollWG sync.WaitGroup
+	pollWG.Go(func() {
+		ticker := time.NewTicker(attributionConnPollCadence)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-pollCtx.Done():
+				return
+			case <-ticker.C:
+				connsResp, connErr := m.routerClient.Connections(pollCtx)
+				if connErr != nil {
+					continue
+				}
+				if matched := matchConnectionOutbound(
+					connsResp.Connections,
+					targetHost,
+					knownOutbounds,
+				); matched != "" {
+					liveMatch = matched
+					return
+				}
+			}
+		}
+	})
+
 	info, err := m.resolver.ResolveForInterface(
 		ctx,
 		m.physicalIface,
 	)
+	cancelPoll()
+	pollWG.Wait()
+
 	if err != nil {
+		m.clearAttributedRouterEgress()
 		return
 	}
 
-	connsResp, err := m.routerClient.Connections(ctx)
-	if err != nil {
-		return
-	}
-
-	targetHost := strings.ToLower(m.resolver.IPInfoHost())
-	matchedOutbound := matchConnectionOutbound(
-		connsResp.Connections,
-		targetHost,
-		knownOutbounds,
-	)
+	matchedOutbound := liveMatch
 	if matchedOutbound == "" {
+		connsResp, connErr := m.routerClient.Connections(ctx)
+		if connErr == nil {
+			matchedOutbound = matchConnectionOutbound(
+				connsResp.Connections,
+				targetHost,
+				knownOutbounds,
+			)
+		}
+	}
+
+	if matchedOutbound == "" {
+		m.clearAttributedRouterEgress()
 		return
 	}
+
+	m.mu.Lock()
+	m.attributedOutbound = matchedOutbound
+	m.attributedInfo = info
+	m.attributedGen = m.resolver.Generation()
+	m.mu.Unlock()
 
 	// Do not overwrite explicit Outbound Endpoint GeoIP if already resolved.
 	if _, exists := outbounds[matchedOutbound]; !exists {
 		outbounds[matchedOutbound] = info
 	}
+}
+
+func (m *Monitor) clearAttributedRouterEgress() {
+	m.mu.Lock()
+	m.attributedOutbound = ""
+	m.attributedInfo = Info{
+		IP:        "",
+		Country:   "",
+		City:      "",
+		ASN:       "",
+		Org:       "",
+		Source:    "",
+		FetchedAt: time.Time{},
+	}
+	m.attributedGen = 0
+	m.mu.Unlock()
 }
 
 func matchConnectionOutbound(
@@ -447,19 +532,14 @@ func matchConnectionOutbound(
 		}
 	}
 
-	if bestConn == nil || len(bestConn.Chains) == 0 {
+	if bestConn == nil {
 		return ""
 	}
 
-	if len(knownOutbounds) > 0 {
-		for _, chain := range bestConn.Chains {
-			if _, ok := knownOutbounds[chain]; ok {
-				return chain
-			}
-		}
-	}
-
-	return bestConn.Chains[0]
+	return router.PickConnectionOutbound(
+		bestConn.Chains,
+		knownOutbounds,
+	)
 }
 
 func (m *Monitor) recordEndpointStateLocked(ep EndpointStatus) (events.Event, bool) {

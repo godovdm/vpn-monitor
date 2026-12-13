@@ -94,6 +94,7 @@ type Resolver struct {
 
 	mu    sync.RWMutex
 	cache map[string]cacheEntry
+	gen   uint64
 }
 
 // NewResolver constructs an Egress Resolver backed by probe and clk.
@@ -119,6 +120,7 @@ func NewResolver(
 		socksProxy:         "",
 		mu:                 sync.RWMutex{},
 		cache:              map[string]cacheEntry{},
+		gen:                0,
 	}
 
 	for _, opt := range opts {
@@ -241,10 +243,29 @@ func (r *Resolver) ResolveIP(
 	return info, nil
 }
 
+// Generation returns a monotonic counter incremented each time the cache is invalidated.
+func (r *Resolver) Generation() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	return r.gen
+}
+
+// CachedForInterface returns a valid (non-expired) cached Egress Info for iface without performing network I/O.
+func (r *Resolver) CachedForInterface(iface string) (Info, bool) {
+	key := "default"
+	if iface != "" {
+		key = "iface:" + iface
+	}
+
+	return r.getCached(key)
+}
+
 // Invalidate clears all cached Egress entries.
 func (r *Resolver) Invalidate() {
 	r.mu.Lock()
 	clear(r.cache)
+	r.gen++
 	r.mu.Unlock()
 }
 
