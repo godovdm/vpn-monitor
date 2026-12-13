@@ -294,7 +294,7 @@ func (e *Engine) runMacRouteStage(
 
 	target := domain
 	if len(dnsRes.IPs) > 0 {
-		target = dnsRes.IPs[0]
+		target = pickRouteTargetIP(dnsRes.IPs)
 	}
 
 	route, err := e.deps.HostProbe.RouteForHost(
@@ -460,7 +460,7 @@ func (e *Engine) runRouterStage(
 		}
 	}
 
-	outbound := pickOutbound(
+	outbound := router.PickConnectionOutbound(
 		matched.Chains,
 		knownOutbounds,
 	)
@@ -596,22 +596,14 @@ func isBetterCandidate(
 	return start.After(bestStart)
 }
 
-func pickOutbound(
-	chains []string,
-	knownOutbounds map[string]struct{},
-) string {
-	if len(chains) == 0 {
-		return ""
-	}
-	if len(knownOutbounds) > 0 {
-		for _, chain := range chains {
-			if _, ok := knownOutbounds[chain]; ok {
-				return chain
-			}
+func pickRouteTargetIP(ips []string) string {
+	for _, raw := range ips {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && (addr.Is4() || addr.Is4In6()) {
+			return addr.Unmap().String()
 		}
 	}
 
-	return chains[0]
+	return ips[0]
 }
 
 // SummarizeRule returns a compact human-readable rule label alongside the full raw rule string.

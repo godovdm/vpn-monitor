@@ -80,3 +80,23 @@ type Snapshot struct {
 	LastError string     `json:"last_error,omitempty"`
 	UpdatedAt time.Time  `json:"updated_at"`
 }
+
+// PickConnectionOutbound selects the best outbound name from a Clash connection's chains,
+// preferring entries present in knownOutbounds and falling back to chains[0].
+func PickConnectionOutbound(
+	chains []string,
+	knownOutbounds map[string]struct{},
+) string {
+	if len(chains) == 0 {
+		return ""
+	}
+	if len(knownOutbounds) > 0 {
+		for _, chain := range chains {
+			if _, ok := knownOutbounds[chain]; ok {
+				return chain
+			}
+		}
+	}
+
+	return chains[0]
+}

@@ -1257,3 +1257,111 @@ func TestEngineStageSpecificReachabilityFailures(t *testing.T) {
 		)
 	}
 }
+
+func TestEngineMacRoutePrefersIPv4OverIPv6(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(
+		2026,
+		time.December,
+		13,
+		10,
+		30,
+		0,
+		0,
+		time.UTC,
+	)
+
+	cases := []struct {
+		name      string
+		dnsIPs    []string
+		wantIface string
+	}{
+		{
+			name:      "prefers IPv4 when returned alongside IPv6",
+			dnsIPs:    []string{"2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"},
+			wantIface: "en0",
+		},
+		{
+			name:      "falls back to IPv6 when no IPv4 is returned",
+			dnsIPs:    []string{"2606:2800:220:1:248:1893:25c8:1946"},
+			wantIface: "en1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(
+			tc.name,
+			func(t *testing.T) {
+				t.Parallel()
+
+				clk := clock.NewFake(baseTime)
+				hp := &fakeHostProbe{
+					routeByHost: map[string]host.Route{
+						"93.184.216.34": {
+							Interface: "en0",
+							Gateway:   "192.168.2.1",
+						},
+						"2606:2800:220:1:248:1893:25c8:1946": {
+							Interface: "en1",
+							Gateway:   "fe80::1",
+						},
+					},
+					defaultRt: host.Route{
+						Interface: "en9",
+						Gateway:   "",
+					},
+					routeErr: nil,
+				}
+				tp := &fakeTraceProbe{
+					mu:            sync.Mutex{},
+					lookupIPs:     tc.dnsIPs,
+					lookupDur:     5 * time.Millisecond,
+					lookupErr:     nil,
+					openConn:      nil,
+					openErr:       nil,
+					openCalls:     0,
+					tcpDur:        5 * time.Millisecond,
+					tcpErr:        nil,
+					tlsDur:        5 * time.Millisecond,
+					tlsErr:        nil,
+					httpStatus:    http.StatusOK,
+					httpDur:       5 * time.Millisecond,
+					httpErr:       nil,
+					boundHTTPFunc: nil,
+				}
+
+				engine := trace.NewEngine(
+					trace.Dependencies{
+						HostProbe:      hp,
+						HostSnapshot:   nil,
+						RouterClient:   nil,
+						RouterSnapshot: nil,
+						EgressResolver: nil,
+						EgressSnapshot: nil,
+						TraceProbe:     tp,
+						Clock:          clk,
+					},
+				)
+
+				res, err := engine.Trace(
+					context.Background(),
+					"dualstack.example",
+				)
+				if err != nil {
+					t.Fatalf(
+						"Trace error: %v",
+						err,
+					)
+				}
+				if res.Mac.Interface != tc.wantIface {
+					t.Errorf(
+						"Mac.Interface = %q, want %q",
+						res.Mac.Interface,
+						tc.wantIface,
+					)
+				}
+			},
+		)
+	}
+}

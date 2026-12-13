@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
@@ -78,14 +79,13 @@ func (p *MacProbe) DefaultRoute(ctx context.Context) (Route, error) {
 	return p.RouteForHost(ctx, "default")
 }
 
-// RouteForHost queries the macOS routing table for a destination host or "default".
+// RouteForHost queries the macOS routing table for a destination host, IPv4/IPv6 literal, or "default".
 func (*MacProbe) RouteForHost(ctx context.Context, target string) (Route, error) {
+	args := routeGetArgs(target)
 	out, err := exec.CommandContext(
 		ctx,
 		"route",
-		"-n",
-		"get",
-		target,
+		args...,
 	).Output()
 	if err != nil {
 		return Route{
@@ -99,6 +99,22 @@ func (*MacProbe) RouteForHost(ctx context.Context, target string) (Route, error)
 	}
 
 	return ParseRouteOutput(string(out)), nil
+}
+
+func routeGetArgs(target string) []string {
+	trimmed := strings.TrimSpace(target)
+	unbracketed := strings.TrimSuffix(
+		strings.TrimPrefix(
+			trimmed,
+			"[",
+		),
+		"]",
+	)
+	if addr, err := netip.ParseAddr(unbracketed); err == nil && addr.Is6() {
+		return []string{"-n", "get", "-inet6", unbracketed}
+	}
+
+	return []string{"-n", "get", target}
 }
 
 // DNSServers reads the system DNS servers via `scutil --dns`.
