@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ import (
 
 const (
 	defaultClientTimeout = 5 * time.Second
-	defaultCheckTimeout  = 15 * time.Second
+	defaultCheckTimeout  = 45 * time.Second
 	sseMaxTokenSize      = 1024 * 1024
 )
 
@@ -114,9 +115,9 @@ func (c *Client) Check(
 
 	resp, err := checkClient.Do(req)
 	if err != nil {
-		return trace.Result{}, fmt.Errorf(
-			"%w: %w",
-			ErrDaemonUnreachable,
+		return trace.Result{}, classifyRequestError(
+			ctx,
+			path,
 			err,
 		)
 	}
@@ -222,13 +223,9 @@ func (c *Client) StreamEvents(
 
 	resp, err := streamClient.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		return fmt.Errorf(
-			"%w: %w",
-			ErrDaemonUnreachable,
+		return classifyRequestError(
+			ctx,
+			path,
 			err,
 		)
 	}
@@ -348,9 +345,9 @@ func (c *Client) getJSON(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf(
-			"%w: %w",
-			ErrDaemonUnreachable,
+		return classifyRequestError(
+			ctx,
+			path,
 			err,
 		)
 	}
@@ -373,4 +370,39 @@ func (c *Client) getJSON(
 	}
 
 	return nil
+}
+
+func classifyRequestError(
+	ctx context.Context,
+	path string,
+	err error,
+) error {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf(
+			"request to %s timed out: %w",
+			path,
+			err,
+		)
+	}
+
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return fmt.Errorf(
+			"request to %s timed out: %w",
+			path,
+			err,
+		)
+	}
+
+	return fmt.Errorf(
+		"%w: %w",
+		ErrDaemonUnreachable,
+		err,
+	)
 }
