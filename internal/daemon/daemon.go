@@ -1,0 +1,247 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/godovdm/vpn-monitor/internal/api"
+	"github.com/godovdm/vpn-monitor/internal/clock"
+	"github.com/godovdm/vpn-monitor/internal/config"
+	"github.com/godovdm/vpn-monitor/internal/events"
+	"github.com/godovdm/vpn-monitor/internal/host"
+)
+
+const (
+	readHeaderTimeout = 5 * time.Second
+	shutdownTimeout   = 5 * time.Second
+)
+
+// StatusEnricher allows additional subsystems (router, canaries, egress) to populate StatusResponse.
+type StatusEnricher func(resp *api.StatusResponse)
+
+// Option customizes a Daemon instance.
+type Option func(*Daemon)
+
+// WithVersion overrides the reported API version string.
+func WithVersion(version string) Option {
+	return func(d *Daemon) {
+		d.version = version
+	}
+}
+
+// WithStatusEnricher registers a hook called when building GET /api/v1/status.
+func WithStatusEnricher(fn StatusEnricher) Option {
+	return func(d *Daemon) {
+		if fn != nil {
+			d.enrichers = append(
+				d.enrichers,
+				fn,
+			)
+		}
+	}
+}
+
+// WithRoute registers an additional HTTP handler on the daemon's ServeMux.
+func WithRoute(
+	pattern string,
+	handler http.Handler,
+) Option {
+	return func(d *Daemon) {
+		d.mux.Handle(
+			pattern,
+			handler,
+		)
+	}
+}
+
+// Daemon runs background network monitors and serves the local HTTP/SSE API.
+type Daemon struct {
+	cfg           config.Config
+	clock         clock.Clock
+	events        events.Store
+	hostCollector *host.Collector
+	mux           *http.ServeMux
+	version       string
+	enrichers     []StatusEnricher
+}
+
+// New constructs a Daemon with its host collector, event store, and HTTP routes.
+func New(
+	cfg config.Config,
+	hostProbe host.HostProbe,
+	store events.Store,
+	clk clock.Clock,
+	opts ...Option,
+) *Daemon {
+	collector := host.NewCollector(
+		hostProbe,
+		store,
+		clk,
+	)
+
+	d := &Daemon{
+		cfg:           cfg,
+		clock:         clk,
+		events:        store,
+		hostCollector: collector,
+		mux:           http.NewServeMux(),
+		version:       api.Version,
+		enrichers:     nil,
+	}
+
+	d.mux.HandleFunc(
+		"GET /api/v1/status",
+		d.handleStatus,
+	)
+	d.mux.HandleFunc(
+		"GET /api/v1/health",
+		d.handleHealth,
+	)
+
+	for _, opt := range opts {
+		opt(d)
+	}
+
+	return d
+}
+
+// Handler returns the daemon's HTTP handler for serving or httptest.NewServer.
+func (d *Daemon) Handler() http.Handler {
+	return d.mux
+}
+
+// Events returns the daemon's Event store.
+func (d *Daemon) Events() events.Store {
+	return d.events
+}
+
+// HostCollector returns the host network collector.
+func (d *Daemon) HostCollector() *host.Collector {
+	return d.hostCollector
+}
+
+// PollOnce executes one synchronous polling cycle across host monitors.
+func (d *Daemon) PollOnce(ctx context.Context) error {
+	_, err := d.hostCollector.Poll(ctx)
+	return err
+}
+
+// Run performs an initial poll, starts background polling, and serves HTTP until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	// Best-effort initial snapshot so the first /api/v1/status call has data immediately.
+	_ = d.PollOnce(ctx)
+
+	pollInterval := d.cfg.Daemon.HostPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+
+	ticker := d.clock.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C():
+				_ = d.PollOnce(ctx)
+			}
+		}
+	}()
+
+	//nolint:exhaustruct
+	srv := &http.Server{
+		Addr:              d.cfg.Daemon.Addr(),
+		Handler:           d.mux,
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+
+	errCh := make(
+		chan error,
+		1,
+	)
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(
+			context.Background(),
+			shutdownTimeout,
+		)
+		defer cancel()
+
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf(
+				"shutdown http server: %w",
+				err,
+			)
+		}
+
+		return <-errCh
+	}
+}
+
+func (d *Daemon) handleStatus(
+	w http.ResponseWriter,
+	_ *http.Request,
+) {
+	resp := api.StatusResponse{
+		Version:   d.version,
+		Timestamp: d.clock.Now(),
+		Host:      d.hostCollector.Snapshot(),
+		Router:    nil,
+		Canaries:  nil,
+	}
+	for _, enrich := range d.enrichers {
+		enrich(&resp)
+	}
+
+	writeJSON(
+		w,
+		http.StatusOK,
+		resp,
+	)
+}
+
+func (d *Daemon) handleHealth(
+	w http.ResponseWriter,
+	_ *http.Request,
+) {
+	resp := api.HealthResponse{
+		Status:    "ok",
+		Version:   d.version,
+		Timestamp: d.clock.Now(),
+	}
+	writeJSON(
+		w,
+		http.StatusOK,
+		resp,
+	)
+}
+
+func writeJSON(
+	w http.ResponseWriter,
+	statusCode int,
+	payload any,
+) {
+	w.Header().Set(
+		"Content-Type",
+		"application/json",
+	)
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
+}
