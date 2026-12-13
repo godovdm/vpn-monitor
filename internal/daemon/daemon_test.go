@@ -383,12 +383,12 @@ func TestDaemonStatusIncludesCanariesAndEmitsEvents(t *testing.T) {
 func TestDaemonStatusIncludesRouterOnlineAndOfflineDegradation(t *testing.T) {
 	t.Parallel()
 
-	var gotAuth string
+	var gotAuth atomic.Value
 	clashSrv := httptest.NewServer(http.HandlerFunc(func(
 		w http.ResponseWriter,
 		r *http.Request,
 	) {
-		gotAuth = r.Header.Get("Authorization")
+		gotAuth.Store(r.Header.Get("Authorization"))
 		w.Header().Set(
 			"Content-Type",
 			"application/json",
@@ -486,10 +486,10 @@ func TestDaemonStatusIncludesRouterOnlineAndOfflineDegradation(t *testing.T) {
 			err,
 		)
 	}
-	if gotAuth != "Bearer my-secret" {
+	if auth, _ := gotAuth.Load().(string); auth != "Bearer my-secret" {
 		t.Errorf(
 			"Clash Authorization header = %q, want Bearer my-secret",
-			gotAuth,
+			auth,
 		)
 	}
 	if status.Router == nil {
