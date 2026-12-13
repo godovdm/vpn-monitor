@@ -106,6 +106,14 @@ func RunWithOptions(
 			stdout,
 			stderr,
 		)
+	case "check":
+		err = runCheck(
+			ctx,
+			globalConfigPath,
+			cmdArgs,
+			stdout,
+			stderr,
+		)
 	case "events":
 		err = runEvents(
 			ctx,
@@ -1071,6 +1079,10 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(
 		w,
 		"  status    Show current Mac host, Local VPN, and network status",
+	)
+	_, _ = fmt.Fprintln(
+		w,
+		"  check     Run an on-demand Domain Trace (DNS, Mac route, router, Egress, TCP/TLS/HTTP)",
 	)
 	_, _ = fmt.Fprintln(
 		w,

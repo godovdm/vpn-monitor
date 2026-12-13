@@ -8,6 +8,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
 	"github.com/godovdm/vpn-monitor/internal/router"
+	"github.com/godovdm/vpn-monitor/internal/trace"
 )
 
 // Version is the default daemon/API version string.
@@ -34,6 +35,14 @@ type HealthResponse struct {
 type EventsResponse struct {
 	Events []events.Event `json:"events"`
 }
+
+// CheckRequest is the JSON payload sent to POST /api/v1/check.
+type CheckRequest struct {
+	Domain string `json:"domain"`
+}
+
+// CheckResponse is the JSON payload returned by POST /api/v1/check.
+type CheckResponse = trace.Result
 
 // ErrorResponse is the JSON payload returned on API error responses.
 type ErrorResponse struct {

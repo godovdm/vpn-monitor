@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,12 @@ import (
 	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/events"
+	"github.com/godovdm/vpn-monitor/internal/trace"
 )
 
 const (
 	defaultClientTimeout = 5 * time.Second
+	defaultCheckTimeout  = 15 * time.Second
 	sseMaxTokenSize      = 1024 * 1024
 )
 
@@ -66,6 +69,86 @@ func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	}
 
 	return resp, nil
+}
+
+// Check calls POST /api/v1/check to run an on-demand Domain Trace for domain.
+func (c *Client) Check(
+	ctx context.Context,
+	domain string,
+) (trace.Result, error) {
+	body, err := json.Marshal(
+		CheckRequest{
+			Domain: domain,
+		},
+	)
+	if err != nil {
+		return trace.Result{}, fmt.Errorf(
+			"encode check request: %w",
+			err,
+		)
+	}
+
+	path := "/api/v1/check"
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+path,
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		return trace.Result{}, fmt.Errorf(
+			"build request %s: %w",
+			path,
+			err,
+		)
+	}
+	req.Header.Set(
+		"Content-Type",
+		"application/json",
+	)
+
+	checkClient := *c.httpClient
+	if checkClient.Timeout == defaultClientTimeout {
+		checkClient.Timeout = defaultCheckTimeout
+	}
+
+	resp, err := checkClient.Do(req)
+	if err != nil {
+		return trace.Result{}, fmt.Errorf(
+			"%w: %w",
+			ErrDaemonUnreachable,
+			err,
+		)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		var errResp ErrorResponse
+		if decErr := json.NewDecoder(resp.Body).Decode(&errResp); decErr == nil && errResp.Error != "" {
+			return trace.Result{}, fmt.Errorf(
+				"daemon returned HTTP %d for %s: %s",
+				resp.StatusCode,
+				path,
+				errResp.Error,
+			)
+		}
+		return trace.Result{}, fmt.Errorf(
+			"daemon returned HTTP %d for %s",
+			resp.StatusCode,
+			path,
+		)
+	}
+
+	var result trace.Result
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return trace.Result{}, fmt.Errorf(
+			"decode %s response: %w",
+			path,
+			err,
+		)
+	}
+
+	return result, nil
 }
 
 // Health calls GET /api/v1/health.

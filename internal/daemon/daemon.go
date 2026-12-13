@@ -19,6 +19,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/host"
 	"github.com/godovdm/vpn-monitor/internal/netprobe"
 	"github.com/godovdm/vpn-monitor/internal/router"
+	"github.com/godovdm/vpn-monitor/internal/trace"
 )
 
 const (
@@ -121,12 +122,36 @@ func WithEgressMonitorOptions(opts ...egress.MonitorOption) Option {
 	}
 }
 
+// WithTraceProbe injects a custom TraceProbe seam for on-demand Domain Trace diagnostics.
+func WithTraceProbe(probe netprobe.TraceProbe) Option {
+	return func(d *Daemon) {
+		if probe != nil {
+			d.traceProbe = probe
+		}
+	}
+}
+
+// WithTraceOptions appends options for the daemon's Domain Trace Engine.
+func WithTraceOptions(opts ...trace.Option) Option {
+	return func(d *Daemon) {
+		if len(opts) > 0 {
+			d.traceOpts = append(
+				d.traceOpts,
+				opts...,
+			)
+		}
+	}
+}
+
 // Daemon runs background network monitors and serves the local HTTP/SSE API.
 type Daemon struct {
 	cfg                  config.Config
 	clock                clock.Clock
 	events               events.Store
 	netProbe             netprobe.NetProbe
+	traceProbe           netprobe.TraceProbe
+	traceOpts            []trace.Option
+	traceEngine          *trace.Engine
 	hostCollector        *host.Collector
 	routerMonitor        *router.Monitor
 	routerHTTPClient     *http.Client
@@ -161,6 +186,9 @@ func New(
 		clock:                clk,
 		events:               store,
 		netProbe:             nil,
+		traceProbe:           nil,
+		traceOpts:            nil,
+		traceEngine:          nil,
 		hostCollector:        collector,
 		routerMonitor:        nil,
 		routerHTTPClient:     nil,
@@ -191,6 +219,10 @@ func New(
 	d.mux.HandleFunc(
 		"GET /api/v1/events/stream",
 		d.handleEventsStream,
+	)
+	d.mux.HandleFunc(
+		"POST /api/v1/check",
+		d.handleCheck,
 	)
 
 	for _, opt := range opts {
@@ -276,6 +308,44 @@ func New(
 		monitorOpts...,
 	)
 
+	if d.traceProbe == nil {
+		if tp, ok := d.netProbe.(netprobe.TraceProbe); ok {
+			d.traceProbe = tp
+		} else {
+			d.traceProbe = netprobe.NewReal(
+				netprobe.WithProxyURL(cfg.Router.SocksProxy),
+			)
+		}
+	}
+
+	traceOpts := []trace.Option{
+		trace.WithStubIPs(cfg.DNS.StubIPs),
+	}
+	traceOpts = append(
+		traceOpts,
+		d.traceOpts...,
+	)
+
+	d.traceEngine = trace.NewEngine(
+		trace.Dependencies{
+			HostProbe:      hostProbe,
+			HostSnapshot:   collector.Snapshot,
+			RouterClient:   d.RouterClient(),
+			RouterSnapshot: routerSnapFn,
+			EgressResolver: d.egressResolver,
+			EgressSnapshot: func() *egress.Snapshot {
+				if d.egressMonitor == nil || !d.egressMonitor.HasData() {
+					return nil
+				}
+				snap := d.egressMonitor.Snapshot()
+				return &snap
+			},
+			TraceProbe: d.traceProbe,
+			Clock:      clk,
+		},
+		traceOpts...,
+	)
+
 	return d
 }
 
@@ -325,6 +395,11 @@ func (d *Daemon) EgressResolver() *egress.Resolver {
 // EgressMonitor returns the daemon's Egress and Outbound Endpoint monitor.
 func (d *Daemon) EgressMonitor() *egress.Monitor {
 	return d.egressMonitor
+}
+
+// TraceEngine returns the daemon's on-demand Domain Trace engine.
+func (d *Daemon) TraceEngine() *trace.Engine {
+	return d.traceEngine
 }
 
 // PollOnce executes one synchronous polling cycle across host, router, Canary, and Egress monitors.
@@ -541,6 +616,55 @@ func (d *Daemon) handleStatus(
 		w,
 		http.StatusOK,
 		resp,
+	)
+}
+
+func (d *Daemon) handleCheck(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	var req api.CheckRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(
+			w,
+			http.StatusBadRequest,
+			api.ErrorResponse{
+				Error: "invalid JSON request body",
+			},
+		)
+		return
+	}
+
+	if d.traceEngine == nil {
+		writeJSON(
+			w,
+			http.StatusServiceUnavailable,
+			api.ErrorResponse{
+				Error: "domain trace engine unavailable",
+			},
+		)
+		return
+	}
+
+	res, err := d.traceEngine.Trace(
+		r.Context(),
+		req.Domain,
+	)
+	if err != nil {
+		writeJSON(
+			w,
+			http.StatusBadRequest,
+			api.ErrorResponse{
+				Error: err.Error(),
+			},
+		)
+		return
+	}
+
+	writeJSON(
+		w,
+		http.StatusOK,
+		res,
 	)
 }
 

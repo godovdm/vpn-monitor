@@ -2,6 +2,7 @@ package netprobe
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -43,10 +44,20 @@ func WithProxyURL(rawURL string) Option {
 	}
 }
 
-// RealProbe implements NetProbe using real OS sockets (with IP_BOUND_IF on macOS).
+// WithTLSConfig configures an optional TLS client configuration for RealProbe.
+func WithTLSConfig(cfg *tls.Config) Option {
+	return func(p *RealProbe) {
+		if cfg != nil {
+			p.tlsConfig = cfg.Clone()
+		}
+	}
+}
+
+// RealProbe implements NetProbe and TraceProbe using real OS sockets (with IP_BOUND_IF on macOS).
 type RealProbe struct {
 	dialTimeout time.Duration
 	proxyURL    *url.URL
+	tlsConfig   *tls.Config
 }
 
 // NewReal constructs a RealProbe with optional configuration.
@@ -54,6 +65,7 @@ func NewReal(opts ...Option) *RealProbe {
 	p := &RealProbe{
 		dialTimeout: defaultDialTimeout,
 		proxyURL:    nil,
+		tlsConfig:   nil,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -115,6 +127,7 @@ func (p *RealProbe) DoBoundHTTP(
 	//nolint:exhaustruct
 	transport := &http.Transport{
 		DisableKeepAlives: true,
+		TLSClientConfig:   p.cloneTLSConfig(""),
 		DialContext: func(
 			dialCtx context.Context,
 			_ string,
