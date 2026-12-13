@@ -1,0 +1,5 @@
+# Router NAT Correlation and Outbound Endpoint Strategy
+
+Reconnaissance of the target home network showed two constraints not visible from standard Clash API documentation: (1) NAT sits between the Mac (`192.168.1.x`) and the OpenWrt `podkop` router (`192.168.2.1`, seeing `sourceIP: 192.168.2.213`), and (2) `sing-box` runs in `tproxy-in`-only mode with no SOCKS/HTTP inbound (`port: 0`, `socks-port: 0`) and `/proxies` does not expose upstream VLESS server IPs.
+
+Therefore, `Domain Trace` correlates held probe sockets against Clash `/connections` by `metadata.host` (with `destinationIP` fallback) plus connection freshness (`start >= probeStart - 2s`, using `sourcePort` only as a tie-breaker) rather than strict `sourceIP:sourcePort` matching. To resolve `Egress` GeoIP and detect ISP-level VLESS server bans without reconfiguring the router or requiring SSH, each `Outbound` optionally accepts an `Outbound Endpoint` (`host:port`) in `config.yaml`, probed via direct TCP bound to `en0` (`IP_BOUND_IF`) to bypass active `Local VPN`s and avoid TLS handshake false negatives on VLESS Reality.
