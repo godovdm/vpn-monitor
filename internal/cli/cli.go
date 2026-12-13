@@ -15,7 +15,13 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/daemon"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/service"
 )
+
+// Options configures optional dependencies for CLI execution.
+type Options struct {
+	ServiceSystem service.System
+}
 
 // Run executes the vpn-monitor CLI command and returns a process exit code.
 func Run(
@@ -23,6 +29,25 @@ func Run(
 	args []string,
 	stdout io.Writer,
 	stderr io.Writer,
+) int {
+	return RunWithOptions(
+		ctx,
+		args,
+		stdout,
+		stderr,
+		Options{
+			ServiceSystem: nil,
+		},
+	)
+}
+
+// RunWithOptions executes the vpn-monitor CLI command with explicit dependency overrides.
+func RunWithOptions(
+	ctx context.Context,
+	args []string,
+	stdout io.Writer,
+	stderr io.Writer,
+	opts Options,
 ) int {
 	if len(args) == 0 {
 		printUsage(stderr)
@@ -82,6 +107,15 @@ func Run(
 			stdout,
 			stderr,
 		)
+	case "service":
+		err = runService(
+			ctx,
+			globalConfigPath,
+			cmdArgs,
+			stdout,
+			stderr,
+			opts.ServiceSystem,
+		)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -96,6 +130,9 @@ func Run(
 	}
 
 	if err != nil {
+		if errors.Is(err, errUsage) {
+			return 2
+		}
 		_, _ = fmt.Fprintf(
 			stderr,
 			"error: %v\n",
@@ -602,5 +639,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(
 		w,
 		"  events    Show recent events or follow live events via SSE",
+	)
+	_, _ = fmt.Fprintln(
+		w,
+		"  service   Manage the macOS launchd LaunchAgent (install | uninstall | status)",
 	)
 }
