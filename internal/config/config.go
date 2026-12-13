@@ -31,6 +31,7 @@ const (
 	defaultEndpointPollInterval = 60 * time.Second
 	defaultCanaryPollInterval   = 60 * time.Second
 	defaultEgressCacheTTL       = 30 * time.Minute
+	defaultPhysicalInterface    = "en0"
 )
 
 // Config holds the full vpn-monitor configuration.
@@ -90,9 +91,10 @@ type DNSConfig struct {
 	StubIPs []string `yaml:"stub_ips"`
 }
 
-// EgressConfig configures Egress GeoIP caching.
+// EgressConfig configures Egress GeoIP caching and physical interface probing.
 type EgressConfig struct {
-	CacheTTL time.Duration `yaml:"cache_ttl"`
+	CacheTTL          time.Duration `yaml:"cache_ttl"`
+	PhysicalInterface string        `yaml:"physical_interface"`
 }
 
 // Default returns a Config populated with sensible working defaults.
@@ -121,7 +123,8 @@ func Default() Config {
 			StubIPs: nil,
 		},
 		Egress: EgressConfig{
-			CacheTTL: defaultEgressCacheTTL,
+			CacheTTL:          defaultEgressCacheTTL,
+			PhysicalInterface: defaultPhysicalInterface,
 		},
 	}
 }

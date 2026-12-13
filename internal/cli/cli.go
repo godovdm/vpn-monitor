@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/clock"
 	"github.com/godovdm/vpn-monitor/internal/config"
 	"github.com/godovdm/vpn-monitor/internal/daemon"
+	"github.com/godovdm/vpn-monitor/internal/egress"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
 	"github.com/godovdm/vpn-monitor/internal/router"
@@ -507,7 +510,10 @@ func renderStatus(
 	_, _ = fmt.Fprintf(
 		w,
 		"  Local VPN:     %s\n",
-		formatLocalVPNs(status.Host.LocalVPNs),
+		formatLocalVPNs(
+			status.Host.LocalVPNs,
+			status.Egress,
+		),
 	)
 	_, _ = fmt.Fprintf(
 		w,
@@ -524,6 +530,12 @@ func renderStatus(
 		renderRouterStatus(
 			w,
 			status.Router,
+			status.Egress,
+		)
+	} else if status.Egress != nil && len(status.Egress.Endpoints) > 0 {
+		renderStandaloneEndpoints(
+			w,
+			status.Egress,
 		)
 	}
 
@@ -538,6 +550,7 @@ func renderStatus(
 func renderRouterStatus(
 	w io.Writer,
 	r *router.Snapshot,
+	eg *egress.Snapshot,
 ) {
 	_, _ = fmt.Fprintln(
 		w,
@@ -563,6 +576,12 @@ func renderRouterStatus(
 				r.State,
 			)
 		}
+		if eg != nil && len(eg.Endpoints) > 0 {
+			renderEndpointTable(
+				w,
+				eg,
+			)
+		}
 		return
 	}
 
@@ -578,9 +597,90 @@ func renderRouterStatus(
 			w,
 			"  Outbounds:     none",
 		)
+		if eg != nil && len(eg.Endpoints) > 0 {
+			renderEndpointTable(
+				w,
+				eg,
+			)
+		}
 		return
 	}
 
+	hasEndpointOrEgress := eg != nil && (len(eg.Endpoints) > 0 || len(eg.Outbounds) > 0)
+
+	tw := tabwriter.NewWriter(
+		w,
+		0,
+		0,
+		2,
+		' ',
+		0,
+	)
+	if hasEndpointOrEgress {
+		_, _ = fmt.Fprintln(
+			tw,
+			"  OUTBOUND\tSTATUS\tLATENCY\tENDPOINT\tEGRESS\tLAST FAILURE",
+		)
+		for _, ob := range r.Outbounds {
+			_, _ = fmt.Fprintf(
+				tw,
+				"  %s\t%s\t%s\t%s\t%s\t%s\n",
+				ob.Name,
+				ob.Status,
+				formatOutboundLatency(ob),
+				formatOutboundEndpoint(
+					ob.Name,
+					eg,
+				),
+				formatOutboundEgress(
+					ob.Name,
+					eg,
+				),
+				formatLastFailure(ob),
+			)
+		}
+	} else {
+		_, _ = fmt.Fprintln(
+			tw,
+			"  OUTBOUND\tSTATUS\tLATENCY\tLAST FAILURE",
+		)
+		for _, ob := range r.Outbounds {
+			_, _ = fmt.Fprintf(
+				tw,
+				"  %s\t%s\t%s\t%s\n",
+				ob.Name,
+				ob.Status,
+				formatOutboundLatency(ob),
+				formatLastFailure(ob),
+			)
+		}
+	}
+	_ = tw.Flush()
+}
+
+func renderStandaloneEndpoints(
+	w io.Writer,
+	eg *egress.Snapshot,
+) {
+	_, _ = fmt.Fprintln(
+		w,
+		"",
+	)
+	_, _ = fmt.Fprintln(
+		w,
+		"Outbound Endpoints",
+	)
+	renderEndpointTable(
+		w,
+		eg,
+	)
+}
+
+func renderEndpointTable(
+	w io.Writer,
+	eg *egress.Snapshot,
+) {
+	names := slices.Sorted(maps.Keys(eg.Endpoints))
 	tw := tabwriter.NewWriter(
 		w,
 		0,
@@ -591,19 +691,115 @@ func renderRouterStatus(
 	)
 	_, _ = fmt.Fprintln(
 		tw,
-		"  OUTBOUND\tSTATUS\tLATENCY\tLAST FAILURE",
+		"  OUTBOUND\tENDPOINT\tEGRESS",
 	)
-	for _, ob := range r.Outbounds {
+	for _, name := range names {
 		_, _ = fmt.Fprintf(
 			tw,
-			"  %s\t%s\t%s\t%s\n",
-			ob.Name,
-			ob.Status,
-			formatOutboundLatency(ob),
-			formatLastFailure(ob),
+			"  %s\t%s\t%s\n",
+			name,
+			formatOutboundEndpoint(
+				name,
+				eg,
+			),
+			formatOutboundEgress(
+				name,
+				eg,
+			),
 		)
 	}
 	_ = tw.Flush()
+}
+
+func formatOutboundEndpoint(
+	name string,
+	eg *egress.Snapshot,
+) string {
+	if eg == nil {
+		return "-"
+	}
+	ep, ok := eg.Endpoints[name]
+	if !ok {
+		return "-"
+	}
+
+	if ep.Status == egress.EndpointOK {
+		if ep.LatencyMs <= 0 {
+			return "TCP OK <1ms"
+		}
+		return fmt.Sprintf(
+			"TCP OK %dms",
+			ep.LatencyMs,
+		)
+	}
+
+	return string(egress.EndpointUnreachable)
+}
+
+func formatOutboundEgress(
+	name string,
+	eg *egress.Snapshot,
+) string {
+	if eg == nil {
+		return "-"
+	}
+	info, ok := eg.Outbounds[name]
+	if !ok {
+		return "-"
+	}
+
+	return formatEgressInfo(info)
+}
+
+func formatEgressInfo(info egress.Info) string {
+	if info.IP == "" {
+		return "-"
+	}
+
+	var locParts []string
+	if info.Country != "" {
+		locParts = append(
+			locParts,
+			info.Country,
+		)
+	}
+	if info.City != "" {
+		locParts = append(
+			locParts,
+			info.City,
+		)
+	}
+
+	loc := strings.Join(
+		locParts,
+		", ",
+	)
+	var metaParts []string
+	if loc != "" {
+		metaParts = append(
+			metaParts,
+			loc,
+		)
+	}
+	if info.ASN != "" {
+		metaParts = append(
+			metaParts,
+			info.ASN,
+		)
+	}
+
+	if len(metaParts) == 0 {
+		return info.IP
+	}
+
+	return fmt.Sprintf(
+		"%s (%s)",
+		info.IP,
+		strings.Join(
+			metaParts,
+			" · ",
+		),
+	)
 }
 
 func formatOutboundLatency(ob router.Outbound) string {
@@ -788,7 +984,10 @@ func formatInterfaces(ifaces []host.Interface) string {
 	)
 }
 
-func formatLocalVPNs(vpns []host.LocalVPN) string {
+func formatLocalVPNs(
+	vpns []host.LocalVPN,
+	eg *egress.Snapshot,
+) string {
 	if len(vpns) == 0 {
 		return "none"
 	}
@@ -799,14 +998,24 @@ func formatLocalVPNs(vpns []host.LocalVPN) string {
 		len(vpns),
 	)
 	for _, vpn := range vpns {
+		entry := fmt.Sprintf(
+			"%s (%s · %s)",
+			vpn.Name,
+			vpn.Interface,
+			vpn.IPv4,
+		)
+		if eg != nil {
+			if info, ok := eg.LocalVPNs[vpn.Interface]; ok {
+				entry = fmt.Sprintf(
+					"%s -> %s",
+					entry,
+					formatEgressInfo(info),
+				)
+			}
+		}
 		parts = append(
 			parts,
-			fmt.Sprintf(
-				"%s (%s · %s)",
-				vpn.Name,
-				vpn.Interface,
-				vpn.IPv4,
-			),
+			entry,
 		)
 	}
 

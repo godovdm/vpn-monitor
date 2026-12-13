@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/canary"
+	"github.com/godovdm/vpn-monitor/internal/egress"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
 	"github.com/godovdm/vpn-monitor/internal/router"
@@ -19,6 +20,7 @@ type StatusResponse struct {
 	Host      host.Snapshot    `json:"host"`
 	Router    *router.Snapshot `json:"router,omitempty"`
 	Canaries  []canary.Result  `json:"canaries,omitempty"`
+	Egress    *egress.Snapshot `json:"egress,omitempty"`
 }
 
 // HealthResponse is the JSON payload returned by GET /api/v1/health.

@@ -14,15 +14,18 @@ import (
 	"github.com/godovdm/vpn-monitor/internal/canary"
 	"github.com/godovdm/vpn-monitor/internal/clock"
 	"github.com/godovdm/vpn-monitor/internal/config"
+	"github.com/godovdm/vpn-monitor/internal/egress"
 	"github.com/godovdm/vpn-monitor/internal/events"
 	"github.com/godovdm/vpn-monitor/internal/host"
+	"github.com/godovdm/vpn-monitor/internal/netprobe"
 	"github.com/godovdm/vpn-monitor/internal/router"
 )
 
 const (
-	readHeaderTimeout         = 5 * time.Second
-	shutdownTimeout           = 5 * time.Second
-	defaultCanaryPollInterval = 60 * time.Second
+	readHeaderTimeout           = 5 * time.Second
+	shutdownTimeout             = 5 * time.Second
+	defaultCanaryPollInterval   = 60 * time.Second
+	defaultEndpointPollInterval = 60 * time.Second
 )
 
 // StatusEnricher allows additional subsystems (router, canaries, egress) to populate StatusResponse.
@@ -82,22 +85,64 @@ func WithRouterHTTPClient(hc *http.Client) Option {
 	}
 }
 
-// Daemon runs background network monitors and serves the local HTTP/SSE API.
-type Daemon struct {
-	cfg              config.Config
-	clock            clock.Clock
-	events           events.Store
-	hostCollector    *host.Collector
-	routerMonitor    *router.Monitor
-	routerHTTPClient *http.Client
-	canaryMonitor    *canary.Monitor
-	canaryOpts       []canary.Option
-	mux              *http.ServeMux
-	version          string
-	enrichers        []StatusEnricher
+// WithNetProbe injects a custom NetProbe seam for interface-bound dialing and HTTP requests.
+func WithNetProbe(probe netprobe.NetProbe) Option {
+	return func(d *Daemon) {
+		if probe != nil {
+			d.netProbe = probe
+			d.egressPollInPollOnce = true
+		}
+	}
 }
 
-// New constructs a Daemon with its host collector, router monitor, canary monitor, event store, and HTTP routes.
+// WithEgressResolverOptions appends options for the daemon's Egress Resolver.
+func WithEgressResolverOptions(opts ...egress.ResolverOption) Option {
+	return func(d *Daemon) {
+		if len(opts) > 0 {
+			d.egressResolverOpts = append(
+				d.egressResolverOpts,
+				opts...,
+			)
+			d.egressPollInPollOnce = true
+		}
+	}
+}
+
+// WithEgressMonitorOptions appends options for the daemon's Egress and Endpoint Monitor.
+func WithEgressMonitorOptions(opts ...egress.MonitorOption) Option {
+	return func(d *Daemon) {
+		if len(opts) > 0 {
+			d.egressMonitorOpts = append(
+				d.egressMonitorOpts,
+				opts...,
+			)
+			d.egressPollInPollOnce = true
+		}
+	}
+}
+
+// Daemon runs background network monitors and serves the local HTTP/SSE API.
+type Daemon struct {
+	cfg                  config.Config
+	clock                clock.Clock
+	events               events.Store
+	netProbe             netprobe.NetProbe
+	hostCollector        *host.Collector
+	routerMonitor        *router.Monitor
+	routerHTTPClient     *http.Client
+	canaryMonitor        *canary.Monitor
+	canaryOpts           []canary.Option
+	egressResolver       *egress.Resolver
+	egressMonitor        *egress.Monitor
+	egressResolverOpts   []egress.ResolverOption
+	egressMonitorOpts    []egress.MonitorOption
+	egressPollInPollOnce bool
+	mux                  *http.ServeMux
+	version              string
+	enrichers            []StatusEnricher
+}
+
+// New constructs a Daemon with its host collector, router monitor, canary monitor, egress monitor, event store, and HTTP routes.
 func New(
 	cfg config.Config,
 	hostProbe host.HostProbe,
@@ -112,17 +157,23 @@ func New(
 	)
 
 	d := &Daemon{
-		cfg:              cfg,
-		clock:            clk,
-		events:           store,
-		hostCollector:    collector,
-		routerMonitor:    nil,
-		routerHTTPClient: nil,
-		canaryMonitor:    nil,
-		canaryOpts:       nil,
-		mux:              http.NewServeMux(),
-		version:          api.Version,
-		enrichers:        nil,
+		cfg:                  cfg,
+		clock:                clk,
+		events:               store,
+		netProbe:             nil,
+		hostCollector:        collector,
+		routerMonitor:        nil,
+		routerHTTPClient:     nil,
+		canaryMonitor:        nil,
+		canaryOpts:           nil,
+		egressResolver:       nil,
+		egressMonitor:        nil,
+		egressResolverOpts:   nil,
+		egressMonitorOpts:    nil,
+		egressPollInPollOnce: len(cfg.Router.Endpoints) > 0,
+		mux:                  http.NewServeMux(),
+		version:              api.Version,
+		enrichers:            nil,
 	}
 
 	d.mux.HandleFunc(
@@ -144,6 +195,12 @@ func New(
 
 	for _, opt := range opts {
 		opt(d)
+	}
+
+	if d.netProbe == nil {
+		d.netProbe = netprobe.NewReal(
+			netprobe.WithProxyURL(cfg.Router.SocksProxy),
+		)
 	}
 
 	d.canaryMonitor = canary.NewMonitor(
@@ -174,6 +231,50 @@ func New(
 			clk,
 		)
 	}
+
+	resolverOpts := []egress.ResolverOption{
+		egress.WithCacheTTL(cfg.Egress.CacheTTL),
+		egress.WithSocksProxy(cfg.Router.SocksProxy),
+	}
+	resolverOpts = append(
+		resolverOpts,
+		d.egressResolverOpts...,
+	)
+	d.egressResolver = egress.NewResolver(
+		d.netProbe,
+		clk,
+		resolverOpts...,
+	)
+
+	monitorOpts := []egress.MonitorOption{
+		egress.WithPhysicalInterface(cfg.Egress.PhysicalInterface),
+	}
+	monitorOpts = append(
+		monitorOpts,
+		d.egressMonitorOpts...,
+	)
+
+	var routerSnapFn func() *router.Snapshot
+	if d.routerMonitor != nil {
+		routerSnapFn = func() *router.Snapshot {
+			snap := d.routerMonitor.Snapshot()
+			return &snap
+		}
+	}
+
+	d.egressMonitor = egress.NewMonitor(
+		d.egressResolver,
+		d.netProbe,
+		cfg.Router.Endpoints,
+		func() []host.LocalVPN {
+			return collector.Snapshot().LocalVPNs
+		},
+		d.RouterClient(),
+		routerSnapFn,
+		store,
+		clk,
+		monitorOpts...,
+	)
 
 	return d
 }
@@ -211,11 +312,41 @@ func (d *Daemon) RouterClient() *router.Client {
 	return d.routerMonitor.Client()
 }
 
-// PollOnce executes one synchronous polling cycle across host, router, and Canary monitors.
+// NetProbe returns the network-edge probe seam used by the daemon.
+func (d *Daemon) NetProbe() netprobe.NetProbe {
+	return d.netProbe
+}
+
+// EgressResolver returns the daemon's cached Egress GeoIP resolver.
+func (d *Daemon) EgressResolver() *egress.Resolver {
+	return d.egressResolver
+}
+
+// EgressMonitor returns the daemon's Egress and Outbound Endpoint monitor.
+func (d *Daemon) EgressMonitor() *egress.Monitor {
+	return d.egressMonitor
+}
+
+// PollOnce executes one synchronous polling cycle across host, router, Canary, and Egress monitors.
 func (d *Daemon) PollOnce(ctx context.Context) error {
+	var lastEventID uint64
+	if d.events != nil {
+		if recent := d.events.List(1); len(recent) > 0 {
+			lastEventID = recent[0].ID
+		}
+	}
+
 	_, err := d.hostCollector.Poll(ctx)
 	if err != nil {
 		return err
+	}
+
+	if d.events != nil && d.egressResolver != nil {
+		for _, ev := range d.events.List(0) {
+			if ev.ID > lastEventID {
+				d.egressResolver.HandleEvent(ev)
+			}
+		}
 	}
 
 	if d.routerMonitor != nil {
@@ -224,6 +355,10 @@ func (d *Daemon) PollOnce(ctx context.Context) error {
 
 	if d.canaryMonitor != nil {
 		d.canaryMonitor.Poll(ctx)
+	}
+
+	if d.egressMonitor != nil && d.egressPollInPollOnce {
+		d.egressMonitor.Poll(ctx)
 	}
 
 	return nil
@@ -296,6 +431,35 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
+	if d.egressResolver != nil && d.events != nil {
+		go d.egressResolver.WatchEvents(
+			ctx,
+			d.events,
+		)
+	}
+
+	if d.egressMonitor != nil {
+		endpointInterval := d.cfg.Router.EndpointPollInterval
+		if endpointInterval <= 0 {
+			endpointInterval = defaultEndpointPollInterval
+		}
+
+		egressTicker := d.clock.NewTicker(endpointInterval)
+		defer egressTicker.Stop()
+
+		go func() {
+			d.egressMonitor.Poll(ctx)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-egressTicker.C():
+					d.egressMonitor.Poll(ctx)
+				}
+			}
+		}()
+	}
+
 	//nolint:exhaustruct
 	srv := &http.Server{
 		Addr:              d.cfg.Daemon.Addr(),
@@ -355,12 +519,19 @@ func (d *Daemon) handleStatus(
 		canaries = d.canaryMonitor.Snapshot()
 	}
 
+	var egressSnap *egress.Snapshot
+	if d.egressMonitor != nil && d.egressMonitor.HasData() {
+		snap := d.egressMonitor.Snapshot()
+		egressSnap = &snap
+	}
+
 	resp := api.StatusResponse{
 		Version:   d.version,
 		Timestamp: d.clock.Now(),
 		Host:      d.hostCollector.Snapshot(),
 		Router:    routerSnap,
 		Canaries:  canaries,
+		Egress:    egressSnap,
 	}
 	for _, enrich := range d.enrichers {
 		enrich(&resp)
