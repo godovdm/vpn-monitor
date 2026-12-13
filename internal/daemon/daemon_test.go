@@ -3,11 +3,14 @@ package daemon_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/api"
+	"github.com/godovdm/vpn-monitor/internal/canary"
 	"github.com/godovdm/vpn-monitor/internal/clock"
 	"github.com/godovdm/vpn-monitor/internal/config"
 	"github.com/godovdm/vpn-monitor/internal/daemon"
@@ -211,6 +214,162 @@ func TestClientReturnsUnreachableWhenDaemonStopped(t *testing.T) {
 		t.Fatalf(
 			"Status() err = %v, want ErrDaemonUnreachable",
 			err,
+		)
+	}
+}
+
+func TestDaemonStatusIncludesCanariesAndEmitsEvents(t *testing.T) {
+	t.Parallel()
+
+	var corpStatus atomic.Int32
+	corpStatus.Store(http.StatusOK)
+	corpSrv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		_ *http.Request,
+	) {
+		w.WriteHeader(int(corpStatus.Load()))
+	}))
+	defer corpSrv.Close()
+
+	ruSrv := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		_ *http.Request,
+	) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ruSrv.Close()
+
+	now := time.Date(
+		2026,
+		time.March,
+		15,
+		18,
+		0,
+		0,
+		0,
+		time.UTC,
+	)
+	clk := clock.NewFake(now)
+	store := events.NewRingStore(100)
+	probe := &stubHostProbe{
+		interfaces: []host.Interface{
+			{
+				Name:       "en0",
+				IPv4:       []string{"192.168.1.42"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+			{
+				Name:       "utun3",
+				IPv4:       []string{"100.64.5.6"},
+				IPv6:       nil,
+				IsUp:       true,
+				IsLoopback: false,
+			},
+		},
+		defaultRoute: host.Route{
+			Interface: "utun3",
+			Gateway:   "",
+		},
+		dnsServers: []string{"192.168.2.1"},
+		processes:  []string{"/usr/local/bin/netbird"},
+	}
+
+	cfg := config.Default()
+	cfg.Canaries = []config.CanaryConfig{
+		{
+			Name:          "corp",
+			URL:           corpSrv.URL,
+			ExpectedVia:   "netbird",
+			SlowThreshold: 500 * time.Millisecond,
+		},
+		{
+			Name:          "ru-direct",
+			URL:           ruSrv.URL,
+			ExpectedVia:   "direct",
+			SlowThreshold: 500 * time.Millisecond,
+		},
+	}
+
+	d := daemon.New(
+		cfg,
+		probe,
+		store,
+		clk,
+	)
+	if err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf(
+			"PollOnce() error: %v",
+			err,
+		)
+	}
+
+	srv := httptest.NewServer(d.Handler())
+	defer srv.Close()
+
+	client := api.NewClient(
+		srv.URL,
+		srv.Client(),
+	)
+
+	status, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf(
+			"Status() error: %v",
+			err,
+		)
+	}
+
+	if len(status.Canaries) != 2 {
+		t.Fatalf(
+			"len(status.Canaries) = %d, want 2: %+v",
+			len(status.Canaries),
+			status.Canaries,
+		)
+	}
+	if status.Canaries[0].Name != "corp" || status.Canaries[0].Status != canary.StatusOK {
+		t.Errorf(
+			"Canaries[0] = %+v, want corp OK",
+			status.Canaries[0],
+		)
+	}
+	if status.Canaries[1].Name != "ru-direct" || status.Canaries[1].Status != canary.StatusWrongRoute {
+		t.Errorf(
+			"Canaries[1] = %+v, want ru-direct WRONG_ROUTE",
+			status.Canaries[1],
+		)
+	}
+
+	// Simulate corp outage and verify canary.down event + updated status.
+	clk.Advance(1 * time.Minute)
+	corpStatus.Store(http.StatusServiceUnavailable)
+	if err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf(
+			"second PollOnce() error: %v",
+			err,
+		)
+	}
+
+	status2, err := client.Status(context.Background())
+	if err != nil {
+		t.Fatalf(
+			"second Status() error: %v",
+			err,
+		)
+	}
+	if status2.Canaries[0].Status != canary.StatusFail {
+		t.Errorf(
+			"Canaries[0].Status = %q, want FAIL",
+			status2.Canaries[0].Status,
+		)
+	}
+
+	evs := store.List(0)
+	if len(evs) != 1 || evs[0].Type != events.TypeCanaryDown || evs[0].Target != "corp" {
+		t.Errorf(
+			"events = %+v, want 1 canary.down event for corp",
+			evs,
 		)
 	}
 }

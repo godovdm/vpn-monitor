@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"text/tabwriter"
+	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/api"
+	"github.com/godovdm/vpn-monitor/internal/canary"
 	"github.com/godovdm/vpn-monitor/internal/clock"
 	"github.com/godovdm/vpn-monitor/internal/config"
 	"github.com/godovdm/vpn-monitor/internal/daemon"
@@ -256,6 +259,123 @@ func renderStatus(
 		w,
 		"  DNS:           %s\n",
 		formatDNS(status.Host.DNSServers),
+	)
+
+	if len(status.Canaries) > 0 {
+		renderCanaries(
+			w,
+			status.Canaries,
+		)
+	}
+}
+
+func renderCanaries(
+	w io.Writer,
+	canaries []canary.Result,
+) {
+	_, _ = fmt.Fprintln(
+		w,
+		"",
+	)
+	_, _ = fmt.Fprintln(
+		w,
+		"Canaries",
+	)
+
+	tw := tabwriter.NewWriter(
+		w,
+		0,
+		0,
+		2,
+		' ',
+		0,
+	)
+	for _, c := range canaries {
+		_, _ = fmt.Fprintf(
+			tw,
+			"  %s\t%s\t%s\t%s\n",
+			c.Name,
+			c.Status,
+			formatLatency(c.Latency),
+			formatCanaryDetail(c),
+		)
+	}
+	_ = tw.Flush()
+}
+
+func formatLatency(d time.Duration) string {
+	if d <= 0 {
+		return "-"
+	}
+	ms := d.Round(time.Millisecond)
+	if ms < time.Millisecond {
+		return "<1ms"
+	}
+	return ms.String()
+}
+
+func formatCanaryDetail(c canary.Result) string {
+	route := formatCanaryRoute(c)
+	switch c.Status {
+	case canary.StatusWrongRoute:
+		if c.ExpectedVia != "" {
+			if route == "" {
+				return fmt.Sprintf(
+					"expected %s",
+					c.ExpectedVia,
+				)
+			}
+			return fmt.Sprintf(
+				"%s (expected %s)",
+				route,
+				c.ExpectedVia,
+			)
+		}
+		return route
+	case canary.StatusFail:
+		errDetail := c.Error
+		if c.FailureStage != "" && errDetail != "" {
+			errDetail = fmt.Sprintf(
+				"%s: %s",
+				c.FailureStage,
+				errDetail,
+			)
+		} else if c.FailureStage != "" {
+			errDetail = c.FailureStage
+		}
+		if route != "" && errDetail != "" {
+			return fmt.Sprintf(
+				"%s [%s]",
+				route,
+				errDetail,
+			)
+		}
+		if errDetail != "" {
+			return fmt.Sprintf(
+				"[%s]",
+				errDetail,
+			)
+		}
+		return route
+	default:
+		return route
+	}
+}
+
+func formatCanaryRoute(c canary.Result) string {
+	if c.Interface == "" && c.Via == "" {
+		return ""
+	}
+	if c.Interface == "" {
+		return c.Via
+	}
+	if c.Via == "" {
+		return c.Interface
+	}
+	return fmt.Sprintf(
+		"%s (%s)",
+		c.Interface,
+		c.Via,
 	)
 }
 

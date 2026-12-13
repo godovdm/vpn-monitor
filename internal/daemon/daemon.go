@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/godovdm/vpn-monitor/internal/api"
+	"github.com/godovdm/vpn-monitor/internal/canary"
 	"github.com/godovdm/vpn-monitor/internal/clock"
 	"github.com/godovdm/vpn-monitor/internal/config"
 	"github.com/godovdm/vpn-monitor/internal/events"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	readHeaderTimeout = 5 * time.Second
-	shutdownTimeout   = 5 * time.Second
+	readHeaderTimeout         = 5 * time.Second
+	shutdownTimeout           = 5 * time.Second
+	defaultCanaryPollInterval = 60 * time.Second
 )
 
 // StatusEnricher allows additional subsystems (router, canaries, egress) to populate StatusResponse.
@@ -58,18 +60,32 @@ func WithRoute(
 	}
 }
 
+// WithCanaryHTTPClient overrides the HTTP client used by the Canary monitor.
+func WithCanaryHTTPClient(client *http.Client) Option {
+	return func(d *Daemon) {
+		if client != nil {
+			d.canaryOpts = append(
+				d.canaryOpts,
+				canary.WithHTTPClient(client),
+			)
+		}
+	}
+}
+
 // Daemon runs background network monitors and serves the local HTTP/SSE API.
 type Daemon struct {
 	cfg           config.Config
 	clock         clock.Clock
 	events        events.Store
 	hostCollector *host.Collector
+	canaryMonitor *canary.Monitor
+	canaryOpts    []canary.Option
 	mux           *http.ServeMux
 	version       string
 	enrichers     []StatusEnricher
 }
 
-// New constructs a Daemon with its host collector, event store, and HTTP routes.
+// New constructs a Daemon with its host collector, canary monitor, event store, and HTTP routes.
 func New(
 	cfg config.Config,
 	hostProbe host.HostProbe,
@@ -88,6 +104,8 @@ func New(
 		clock:         clk,
 		events:        store,
 		hostCollector: collector,
+		canaryMonitor: nil,
+		canaryOpts:    nil,
 		mux:           http.NewServeMux(),
 		version:       api.Version,
 		enrichers:     nil,
@@ -105,6 +123,17 @@ func New(
 	for _, opt := range opts {
 		opt(d)
 	}
+
+	d.canaryMonitor = canary.NewMonitor(
+		cfg.Canaries,
+		hostProbe,
+		func() []host.LocalVPN {
+			return collector.Snapshot().LocalVPNs
+		},
+		store,
+		clk,
+		d.canaryOpts...,
+	)
 
 	return d
 }
@@ -124,10 +153,23 @@ func (d *Daemon) HostCollector() *host.Collector {
 	return d.hostCollector
 }
 
-// PollOnce executes one synchronous polling cycle across host monitors.
+// CanaryMonitor returns the Canary website monitor.
+func (d *Daemon) CanaryMonitor() *canary.Monitor {
+	return d.canaryMonitor
+}
+
+// PollOnce executes one synchronous polling cycle across host and Canary monitors.
 func (d *Daemon) PollOnce(ctx context.Context) error {
 	_, err := d.hostCollector.Poll(ctx)
-	return err
+	if err != nil {
+		return err
+	}
+
+	if d.canaryMonitor != nil {
+		d.canaryMonitor.Poll(ctx)
+	}
+
+	return nil
 }
 
 // Run performs an initial poll, starts background polling, and serves HTTP until ctx is canceled.
@@ -140,19 +182,40 @@ func (d *Daemon) Run(ctx context.Context) error {
 		pollInterval = 5 * time.Second
 	}
 
-	ticker := d.clock.NewTicker(pollInterval)
-	defer ticker.Stop()
+	hostTicker := d.clock.NewTicker(pollInterval)
+	defer hostTicker.Stop()
 
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C():
-				_ = d.PollOnce(ctx)
+			case <-hostTicker.C():
+				_, _ = d.hostCollector.Poll(ctx)
 			}
 		}
 	}()
+
+	if d.canaryMonitor != nil && len(d.cfg.Canaries) > 0 {
+		canaryInterval := d.cfg.CanaryPollInterval
+		if canaryInterval <= 0 {
+			canaryInterval = defaultCanaryPollInterval
+		}
+
+		canaryTicker := d.clock.NewTicker(canaryInterval)
+		defer canaryTicker.Stop()
+
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-canaryTicker.C():
+					d.canaryMonitor.Poll(ctx)
+				}
+			}
+		}()
+	}
 
 	//nolint:exhaustruct
 	srv := &http.Server{
@@ -199,12 +262,17 @@ func (d *Daemon) handleStatus(
 	w http.ResponseWriter,
 	_ *http.Request,
 ) {
+	var canaries []canary.Result
+	if d.canaryMonitor != nil {
+		canaries = d.canaryMonitor.Snapshot()
+	}
+
 	resp := api.StatusResponse{
 		Version:   d.version,
 		Timestamp: d.clock.Now(),
 		Host:      d.hostCollector.Snapshot(),
 		Router:    nil,
-		Canaries:  nil,
+		Canaries:  canaries,
 	}
 	for _, enrich := range d.enrichers {
 		enrich(&resp)
